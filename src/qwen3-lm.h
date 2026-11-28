@@ -264,10 +264,21 @@ static void qw3lm_alloc_kv_cache(Qwen3LM * m, int n_sets) {
 
 // Clear KV cache for a given set
 static void qw3lm_reset_kv(Qwen3LM * m, int kv_set) {
+    // Rezero what the last use wrote, so every generation starts from the
+    // cache a fresh load has. The attention window is padded past kv_pos
+    // and the mask carries neg inf there, but the matrix-core flash
+    // attention paths (Vulkan coopmat, ROCm) still round differently over
+    // a masked tail of old K/V than over zeros (a masked V of -0 against
+    // +0 moves the output by an ulp), and the LM's sampling turns that
+    // into another song: the second run of a request diverged from the
+    // first. Past the old kv_pos the set is still zero from alloc.
+    if (m->kv_pos[kv_set] > 0) {
+        for (int l = 0; l < m->cfg.n_layers; l++) {
+            ggml_backend_tensor_memset(m->kv_k[kv_set][l], 0, 0, ggml_nbytes(m->kv_k[kv_set][l]));
+            ggml_backend_tensor_memset(m->kv_v[kv_set][l], 0, 0, ggml_nbytes(m->kv_v[kv_set][l]));
+        }
+    }
     m->kv_pos[kv_set] = 0;
-    // No rezero needed: stale values past kv_pos are finite (zeroed at
-    // alloc, then overwritten by real K/V) and the mask carries neg inf
-    // over the padded attention tail.
 }
 
 // Copy KV cache from one set to another (for batched prefill sharing)
