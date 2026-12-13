@@ -292,6 +292,14 @@ int ace_understand_generate(AceUnderstand *      ctx,
     std::vector<int> prompt = build_understand_prompt(*bpe, codes.data(), (int) codes.size());
     fprintf(stderr, "[Understand-Prompt] %zu tokens (%zu codes + framing)\n", prompt.size(), codes.size());
 
+    // The cache holds the prompt and the tokens decoded after it
+    const int max_tokens = 4096;
+    if ((int) prompt.size() + max_tokens > model->cfg.max_seq_len) {
+        fprintf(stderr, "[Understand] FATAL: prompt %zu + budget %d exceeds context %d\n", prompt.size(), max_tokens,
+                model->cfg.max_seq_len);
+        return -1;
+    }
+
     // Step 4: prefill
     Timer              t_gen;
     std::vector<float> logits(V);
@@ -306,7 +314,6 @@ int ace_understand_generate(AceUnderstand *      ctx,
     std::mt19937     rng((uint32_t) seed);
     std::vector<int> gen_tokens;
     bool             past_think = false;
-    int              max_tokens = 4096;
 
     for (int step = 0; step < max_tokens; step++) {
         if (cancel && cancel(cancel_data)) {

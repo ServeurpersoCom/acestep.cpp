@@ -63,6 +63,16 @@ static std::vector<std::string> generate_phase1_batch(Qwen3LM *                 
     int  V       = m->cfg.vocab_size;
     bool use_cfg = cfg_scale > 1.0f && unconds && !unconds->empty();
 
+    // Every set holds its prompt and the tokens decoded after it
+    for (int i = 0; i < N; i++) {
+        size_t longest = use_cfg && (*unconds)[i].size() > prompts[i].size() ? (*unconds)[i].size() : prompts[i].size();
+        if ((int) longest + max_new_tokens > m->cfg.max_seq_len) {
+            fprintf(stderr, "[LM-Phase1] FATAL: prompt %zu + budget %d exceeds context %d\n", longest, max_new_tokens,
+                    m->cfg.max_seq_len);
+            return {};
+        }
+    }
+
     // KV sets: cond [0..N-1], uncond [N..2N-1] if CFG
     for (int i = 0; i < N; i++) {
         qw3lm_reset_kv(m, i);
@@ -324,6 +334,16 @@ static std::vector<std::string> run_phase2_batch(Qwen3LM *                      
     bool shared_prompt = prompts_all_equal(prompts);
     fprintf(stderr, "[LM-Phase2] max_tokens: %d, CFG: %.2f, N=%d, prompts=%s\n", max_tokens, cfg_scale, N,
             shared_prompt ? "shared" : "independent");
+
+    // Every set holds its prompt and the codes decoded after it
+    for (int i = 0; i < N; i++) {
+        size_t longest = use_cfg && unconds[i].size() > prompts[i].size() ? unconds[i].size() : prompts[i].size();
+        if ((int) longest + max_tokens > m->cfg.max_seq_len) {
+            fprintf(stderr, "[LM-Phase2] FATAL: prompt %zu + budget %d exceeds context %d\n", longest, max_tokens,
+                    m->cfg.max_seq_len);
+            return {};
+        }
+    }
 
     // Reset all KV sets: cond [0..N-1], uncond [N..2N-1]
     for (int i = 0; i < N; i++) {

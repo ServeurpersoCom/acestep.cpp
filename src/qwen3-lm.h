@@ -489,8 +489,7 @@ static void qw3lm_forward(Qwen3LM * m, const int * token_ids, int n_tokens, int 
     int                   kv_len = kv_pos + n_tokens;
 
     if (kv_len > c.max_seq_len) {
-        fprintf(stderr, "[LM-Forward] FATAL: kv_len %d > max_seq %d\n", kv_len, c.max_seq_len);
-        return;
+        GGML_ABORT("[LM-Forward] kv_len %d > max_seq %d", kv_len, c.max_seq_len);
     }
 
     // Attention window rounded up to 256 and clamped to the cache size:
@@ -646,8 +645,7 @@ static void qw3lm_forward_batch(Qwen3LM *   m,
             max_kv_len = kl;
         }
         if (kl > c.max_seq_len) {
-            fprintf(stderr, "[LM-Batch] FATAL: kv_len %d > max_seq %d (set %d)\n", kl, c.max_seq_len, kv_sets[i]);
-            exit(1);
+            GGML_ABORT("[LM-Batch] kv_len %d > max_seq %d (set %d)", kl, c.max_seq_len, kv_sets[i]);
         }
     }
 
