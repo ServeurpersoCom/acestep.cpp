@@ -307,17 +307,17 @@ static void cond_ggml_forward(CondGGML *           m,
     // Lyric sliding window mask: bidirectional, |i-j| <= 128
     {
         const int             W = 128;
-        std::vector<uint16_t> mask_data(S_lyric * S_lyric);
+        std::vector<uint16_t> mask_data((size_t) S_lyric * S_lyric);
         for (int i = 0; i < S_lyric; i++) {
             for (int j = 0; j < S_lyric; j++) {
                 int d = i - j;
                 if (d < 0) {
                     d = -d;
                 }
-                mask_data[i * S_lyric + j] = ggml_fp32_to_fp16(d <= W ? 0.0f : -INFINITY);
+                mask_data[(size_t) i * S_lyric + j] = ggml_fp32_to_fp16(d <= W ? 0.0f : -INFINITY);
             }
         }
-        ggml_backend_tensor_set(lyric_slide_mask, mask_data.data(), 0, S_lyric * S_lyric * sizeof(uint16_t));
+        ggml_backend_tensor_set(lyric_slide_mask, mask_data.data(), 0, (size_t) S_lyric * S_lyric * sizeof(uint16_t));
         fprintf(stderr, "[CondEnc] Lyric sliding mask: %dx%d, window=%d\n", S_lyric, S_lyric, W);
     }
 
@@ -331,17 +331,18 @@ static void cond_ggml_forward(CondGGML *           m,
 
         // Timbre sliding window mask: bidirectional, |i-j| <= 128
         const int             W = 128;
-        std::vector<uint16_t> mask_data(S_timbre * S_timbre);
+        std::vector<uint16_t> mask_data((size_t) S_timbre * S_timbre);
         for (int i = 0; i < S_timbre; i++) {
             for (int j = 0; j < S_timbre; j++) {
                 int d = i - j;
                 if (d < 0) {
                     d = -d;
                 }
-                mask_data[i * S_timbre + j] = ggml_fp32_to_fp16(d <= W ? 0.0f : -INFINITY);
+                mask_data[(size_t) i * S_timbre + j] = ggml_fp32_to_fp16(d <= W ? 0.0f : -INFINITY);
             }
         }
-        ggml_backend_tensor_set(timbre_slide_mask, mask_data.data(), 0, S_timbre * S_timbre * sizeof(uint16_t));
+        ggml_backend_tensor_set(timbre_slide_mask, mask_data.data(), 0,
+                                (size_t) S_timbre * S_timbre * sizeof(uint16_t));
         fprintf(stderr, "[CondEnc] Timbre sliding mask: %dx%d, window=%d%s\n", S_timbre, S_timbre, W,
                 m->use_timbre_cls ? " (CLS)" : "");
     }

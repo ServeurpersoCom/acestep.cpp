@@ -427,21 +427,21 @@ static void qwen3_forward(Qwen3GGML * m, const int * token_ids, int S, float * o
     }
 
     if (c.is_causal) {
-        std::vector<uint16_t> mask_data(S * S);
+        std::vector<uint16_t> mask_data((size_t) S * S);
         for (int i = 0; i < S; i++) {
             for (int j = 0; j < S; j++) {
-                float v              = (j <= i) ? 0.0f : -INFINITY;
-                mask_data[i * S + j] = ggml_fp32_to_fp16(v);
+                float v                       = (j <= i) ? 0.0f : -INFINITY;
+                mask_data[(size_t) i * S + j] = ggml_fp32_to_fp16(v);
             }
         }
-        ggml_backend_tensor_set(mask, mask_data.data(), 0, S * S * sizeof(uint16_t));
+        ggml_backend_tensor_set(mask, mask_data.data(), 0, (size_t) S * S * sizeof(uint16_t));
     }
 
     // Compute
     ggml_backend_sched_graph_compute(m->sched, gf);
 
     // Read output [H, S]
-    ggml_backend_tensor_get(out, output, 0, H * S * sizeof(float));
+    ggml_backend_tensor_get(out, output, 0, (size_t) H * S * sizeof(float));
 
     ggml_backend_sched_reset(m->sched);
     ggml_free(ctx);
