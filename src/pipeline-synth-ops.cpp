@@ -21,6 +21,8 @@
 #include <vector>
 
 static const int FRAMES_PER_SECOND = 25;
+static const int FRAMES_PER_CODE   = 5;      // 25 Hz latent frames per 5 Hz audio code
+static const int MAX_LATENT_FRAMES = 15000;  // frames of the silence latent, 600 s
 
 // Locale immune scalar reader. std::from_chars handles ints on every stdlib
 // and floats on every stdlib except libc++ before v20 (AppleClang ships an
@@ -317,13 +319,23 @@ int ops_resolve_T(const AceSynth * ctx, SynthState & s) {
         // s.duration in metas must match actual source length, not JSON default
         s.duration = (float) s.T_cover / (float) FRAMES_PER_SECOND;
     } else if (s.have_codes) {
-        s.T = s.max_codes_len * 5;
+        if (s.max_codes_len > MAX_LATENT_FRAMES / FRAMES_PER_CODE) {
+            fprintf(stderr, "[Resolve-T] FATAL: %d audio codes exceed the %d of the longest song\n", s.max_codes_len,
+                    MAX_LATENT_FRAMES / FRAMES_PER_CODE);
+            return -1;
+        }
+        s.T = s.max_codes_len * FRAMES_PER_CODE;
     } else if (s.use_source_context) {
         // source context requested but neither cover_latents nor codes available.
         // duration fallthrough would produce a meaningless T for source tasks.
         fprintf(stderr, "[Resolve-T] FATAL: use_source_context but no cover_latents and no audio_codes\n");
         return -1;
     } else {
+        if (!(s.duration * FRAMES_PER_SECOND <= MAX_LATENT_FRAMES)) {
+            fprintf(stderr, "[Resolve-T] FATAL: duration %.1fs exceeds the %ds of the longest song\n", s.duration,
+                    MAX_LATENT_FRAMES / FRAMES_PER_SECOND);
+            return -1;
+        }
         s.T = (int) (s.duration * FRAMES_PER_SECOND);
     }
     s.T     = ((s.T + ctx->meta->cfg.patch_size - 1) / ctx->meta->cfg.patch_size) * ctx->meta->cfg.patch_size;
@@ -334,8 +346,8 @@ int ops_resolve_T(const AceSynth * ctx, SynthState & s) {
     fprintf(stderr, "[Resolve-T] seed=%lld, steps=%d, guidance=%.1f, shift=%.1f, duration=%.1fs\n",
             (long long) s.rr.seed, s.num_steps, s.guidance_scale, s.shift, s.duration);
 
-    if (s.T > 15000) {
-        fprintf(stderr, "[Resolve-T] ERROR: T=%d exceeds silence_latent max 15000, skipping\n", s.T);
+    if (s.T > MAX_LATENT_FRAMES) {
+        fprintf(stderr, "[Resolve-T] ERROR: T=%d exceeds silence_latent max %d, skipping\n", s.T, MAX_LATENT_FRAMES);
         return -1;
     }
 
