@@ -1,0 +1,617 @@
+name: Windows Vulkan CLI
+
+on:
+  workflow_dispatch:
+    inputs:
+      approved_sha:
+        description: Reviewed default-branch commit (40 lowercase hex digits)
+        type: string
+        required: true
+
+permissions: {}
+
+env:
+  BINARIES: ace-lm.exe ace-synth.exe ggml.dll ggml-base.dll ggml-cpu.dll ggml-vulkan.dll
+  SDK: '1.4.309.0'
+  SDK_HASH: 48b132169b64fe65cdb0f20970195335a65354e73f1ea5373032c2a8bbad4297
+  SPIRV: 09913f088a1197aba4aefd300a876b2ebbaa3391
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    permissions:
+      contents: read
+
+    outputs:
+      id: ${{ steps.send.outputs.artifact-id }}
+      digest: ${{ steps.send.outputs.artifact-digest }}
+      attempt: ${{ steps.pack.outputs.attempt }}
+      archive: ${{ steps.pack.outputs.archive }}
+      report: ${{ steps.pack.outputs.report }}
+      sums: ${{ steps.pack.outputs.sums }}
+
+    steps:
+      - name: Require owner dispatch on the reviewed commit
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          APPROVED: ${{ inputs.approved_sha }}
+        run: |
+          set -eu
+          [[ "${GITHUB_ACTOR,,}" == "${GITHUB_REPOSITORY_OWNER,,}" ]]
+          [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]
+          [[ "$APPROVED" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$APPROVED" == "$GITHUB_SHA" ]]
+          [[ "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+
+      - name: Check out the reviewed source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: app
+          ref: ${{ github.sha }}
+          submodules: true
+          persist-credentials: false
+
+      - name: Check out matching SPIRV-Headers
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: KhronosGroup/SPIRV-Headers
+          ref: ${{ env.SPIRV }}
+          path: spirv
+          persist-credentials: false
+
+      - name: Build only the two CLI targets and their backends
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $dev = "$env:ProgramFiles\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\Launch-VsDevShell.ps1"
+          & $dev -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+
+          $vk = "$env:RUNNER_TEMP\vk"
+          if ($vk -match '\s' -or (Test-Path $vk)) {
+            throw 'Invalid SDK destination'
+          }
+
+          $url = "https://sdk.lunarg.com/sdk/download/$env:SDK/windows/VulkanSDK-${env:SDK}-Installer.exe"
+          curl.exe -fsSL $url -o sdk.exe
+          if ((Get-FileHash sdk.exe -Algorithm SHA256).Hash -ne $env:SDK_HASH) {
+            throw 'SDK hash mismatch'
+          }
+
+          7z x sdk.exe "-o$vk" -y | Out-Null
+          $env:VULKAN_SDK = $vk
+          $glslc = "$vk\Bin\glslc.exe"
+
+          if ((git -C app rev-parse HEAD) -cne $env:GITHUB_SHA -or
+              (git -C app/ggml rev-parse HEAD) -cne (git -C app rev-parse HEAD:ggml) -or
+              (git -C spirv rev-parse HEAD) -cne $env:SPIRV) {
+            throw 'Wrong checkout'
+          }
+
+          foreach ($dir in 'app','app/ggml','spirv') {
+            if (git -C $dir status --porcelain --untracked-files=all) {
+              throw "Dirty checkout: $dir"
+            }
+          }
+
+          $prefix = "$env:RUNNER_TEMP\headers"
+          cmake -S spirv -B headers -G Ninja `
+            "-DCMAKE_INSTALL_PREFIX=$prefix" `
+            -DSPIRV_HEADERS_ENABLE_TESTS=OFF `
+            -DSPIRV_HEADERS_ENABLE_INSTALL=ON
+          cmake --install headers
+
+          $flags = @(
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DCMAKE_C_COMPILER=cl',
+            '-DCMAKE_CXX_COMPILER=cl',
+            '-DBUILD_SHARED_LIBS=ON',
+            '-DGGML_BACKEND_DL=ON',
+            '-DGGML_CPU=ON',
+            '-DGGML_CPU_ALL_VARIANTS=OFF',
+            '-DGGML_NATIVE=OFF',
+            '-DGGML_OPENMP=OFF',
+            '-DGGML_AVX=OFF',
+            '-DGGML_AVX2=OFF',
+            '-DGGML_SSE42=OFF',
+            '-DGGML_BMI2=OFF',
+            '-DGGML_CUDA=OFF',
+            '-DCMAKE_CUDA_ARCHITECTURES=OFF',
+            '-DGGML_CCACHE=OFF',
+            '-DGGML_VULKAN=ON',
+            "-DVulkan_GLSLC_EXECUTABLE=$glslc",
+            "-DVulkan_INCLUDE_DIR=$vk\Include",
+            "-DVulkan_LIBRARY=$vk\Lib\vulkan-1.lib",
+            "-DSPIRV-Headers_DIR=$prefix\share\cmake\SPIRV-Headers"
+          )
+
+          cmake -S app -B build -G Ninja @flags
+          cmake --build build --target ace-lm ace-synth --parallel 2
+
+          function Get-ToolVersion($name) {
+            (Get-Item (Get-Command $name).Source).VersionInfo.FileVersion
+          }
+
+          @{
+            cl = Get-ToolVersion cl.exe
+            linker = Get-ToolVersion link.exe
+            toolset = $env:VCToolsVersion
+            windows_sdk = $env:WindowsSDKVersion.TrimEnd('\')
+            cmake = (cmake --version)[0]
+            ninja = (ninja --version)
+            glslc = ((& $glslc --version) -join ' ') -replace '\s+', ' '
+            git = (git --version)
+            sevenzip = Get-ToolVersion 7z.exe
+          } | ConvertTo-Json | Set-Content tools.json -Encoding utf8NoBOM
+
+      - name: Package and smoke-test the exact payload
+        id: pack
+        shell: python
+        timeout-minutes: 5
+        run: |
+          import hashlib, io, json, os, platform, re, subprocess
+          import tempfile, urllib.request, zipfile
+          from pathlib import Path
+
+          e = os.environ
+
+          def git(repo, *args):
+              return subprocess.check_output(['git', '-C', repo, *args])
+
+          def notice(path):
+              src = git('app', 'show', 'HEAD:vendor/' + path)
+              return re.search(rb'/\*.*?\*/', src, re.S)[0] + b'\n'
+
+          def remote(path):
+              url = 'https://raw.githubusercontent.com/' + path
+              with urllib.request.urlopen(url, timeout=30) as r:
+                  return r.read(65537)
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def line(name, data):
+              return f'{digest(data)}  {name}\n'.encode()
+
+          tools = json.loads(Path('tools.json').read_bytes())
+          tools['python'] = platform.python_version()
+
+          policy = dict(
+              CMAKE_GENERATOR='Ninja', CMAKE_BUILD_TYPE='Release',
+              CMAKE_C_COMPILER='cl', CMAKE_CXX_COMPILER='cl',
+              BUILD_SHARED_LIBS='ON', GGML_BACKEND_DL='ON',
+              GGML_CPU='ON', GGML_VULKAN='ON', GGML_CUDA='OFF',
+              GGML_CPU_ALL_VARIANTS='OFF', GGML_NATIVE='OFF', GGML_OPENMP='OFF',
+              GGML_AVX='OFF', GGML_AVX2='OFF', GGML_SSE42='OFF', GGML_BMI2='OFF',
+              CMAKE_CUDA_ARCHITECTURES='OFF', GGML_CCACHE='OFF'
+          )
+          cache = Path('build/CMakeCache.txt').read_text(encoding='utf-8')
+          options = {}
+          for key, wanted in policy.items():
+              values = re.findall(rf'^{key}:[A-Z_]+=(.*)$', cache, re.M)
+              if key in ('CMAKE_C_COMPILER', 'CMAKE_CXX_COMPILER'):
+                  values = [Path(v).name.lower().removesuffix('.exe') for v in values]
+              if values != [wanted]:
+                  raise ValueError(f'Unexpected CMake cache entry: {key}')
+              options[key] = values[0]
+
+          info = dict(
+              repository=e['GITHUB_REPOSITORY'],
+              ref=e['GITHUB_REF'],
+              commit=e['GITHUB_SHA'],
+              ggml=git('app/ggml', 'rev-parse', 'HEAD').decode().strip(),
+              run=e['GITHUB_RUN_ID'],
+              attempt=e['GITHUB_RUN_ATTEMPT'],
+              target='windows-x64',
+              cmake=options,
+              runtime_dependencies=dict(
+                  declared=dict(
+                      common=['Windows x64', 'MSVC x64 runtime if dynamically linked'],
+                      vulkan=['Vulkan loader (vulkan-1.dll)', 'Compatible Vulkan driver']
+                  ),
+                  confirmed=[],
+                  status='not_verified'
+              ),
+              tools=tools,
+              sdk=e['SDK'],
+              sdk_sha256=e['SDK_HASH'],
+              spirv=e['SPIRV']
+          )
+          report = (json.dumps(info, sort_keys=True) + '\n').encode()
+
+          files = {
+              n: (Path('build') / n).read_bytes()
+              for n in e['BINARIES'].split()
+          }
+
+          files.update({
+              'build.json': report,
+              'licenses/acestep': git('app', 'show', 'HEAD:LICENSE'),
+              'licenses/ggml': git('app/ggml', 'show', 'HEAD:LICENSE'),
+              'licenses/yyjson': notice('yyjson/yyjson.h'),
+              'licenses/minimp3': notice('minimp3/minimp3.h'),
+              'licenses/CC0': remote(
+                  'lieff/minimp3/a86cb039a949337a271c7a342a73b3392628a882/LICENSE'
+              ),
+              'licenses/SPIRV': git('spirv', 'show', 'HEAD:LICENSE'),
+              'licenses/Vulkan': (
+                  b'Copyright 2015-2025 The Khronos Group Inc.\n'
+                  + remote(
+                      'KhronosGroup/Vulkan-Headers/'
+                      '952f776f6573aafbb62ea717d871cd1d6816c387/'
+                      'LICENSES/Apache-2.0.txt'
+                  )
+              )
+          })
+
+          files['SHA256SUMS'] = b''.join(
+              line(n, files[n]) for n in sorted(files)
+          )
+
+          out = Path('candidate')
+          out.mkdir()
+
+          with zipfile.ZipFile(out / 'cli.zip', 'x') as z:
+              for n in sorted(files):
+                  entry = zipfile.ZipInfo(n, (2020, 1, 1, 0, 0, 0))
+                  entry.create_system = 3
+                  entry.external_attr = 0o100644 << 16
+                  z.writestr(entry, files[n])
+
+          archive = (out / 'cli.zip').read_bytes()
+          sums = line('cli.zip', archive) + line('build.json', report)
+
+          system = e['SystemRoot']
+          with zipfile.ZipFile(io.BytesIO(archive)) as z:
+              if z.namelist() != sorted(files):
+                  raise ValueError('Unexpected candidate inventory')
+              for tool in ('ace-lm.exe', 'ace-synth.exe'):
+                  with tempfile.TemporaryDirectory(dir=e['RUNNER_TEMP']) as tmp:
+                      root = Path(tmp)
+                      for name, original in files.items():
+                          data = z.read(name)
+                          if data != original:
+                              raise ValueError(name)
+                          dest = root / name
+                          dest.parent.mkdir(parents=True, exist_ok=True)
+                          dest.write_bytes(data)
+                      child = dict(SystemRoot=system, WINDIR=system, TEMP=tmp, TMP=tmp,
+                                   PATH=str(Path(system) / 'System32'))
+                      result = subprocess.run(
+                          [str(root / tool)], cwd=root, env=child, timeout=10,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT
+                      )
+                      if result.returncode != 1 or b'Usage:' not in result.stdout:
+                          raise RuntimeError(f'{tool}: unexpected result ({result.returncode})')
+          if (out / 'cli.zip').read_bytes() != archive:
+              raise ValueError('Candidate changed during smoke tests')
+
+          (out / 'build.json').write_bytes(report)
+          (out / 'cli.sha256').write_bytes(sums)
+
+          with open(e['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              print('attempt=' + e['GITHUB_RUN_ATTEMPT'], file=f)
+              for k, data in [
+                  ('archive', archive),
+                  ('report', report),
+                  ('sums', sums)
+              ]:
+                  print(k + '=' + digest(data), file=f)
+
+      - name: Upload the candidate
+        id: send
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: candidate/
+          compression-level: 0
+          if-no-files-found: error
+
+  attest:
+    needs: build
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Validate the exact producer artifact
+        shell: python
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCER: ${{ toJSON(needs.build.outputs) }}
+        run: |
+          import hashlib, io, json, os, re, resource, stat
+          import subprocess, zipfile
+          from pathlib import Path
+
+          M = 1024**2
+          resource.setrlimit(resource.RLIMIT_AS, (1024*M, 1024*M))
+
+          e = os.environ
+          p = json.loads(e['PRODUCER'])
+          repo = e['GITHUB_REPOSITORY']
+          run = e['GITHUB_RUN_ID']
+          sha = e['GITHUB_SHA']
+
+          def check(ok, label):
+              if not ok:
+                  raise ValueError(label)
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def api(path):
+              return json.loads(subprocess.check_output(
+                  ['gh', 'api', f'repos/{repo}/{path}']
+              ))
+
+          check(re.fullmatch('[1-9][0-9]*', p['id']), 'artifact ID')
+          check(
+              re.fullmatch('[1-9][0-9]*', p['attempt'])
+              and int(p['attempt']) <= int(e['GITHUB_RUN_ATTEMPT']),
+              'producer attempt'
+          )
+
+          path = 'actions/artifacts/' + p['id']
+          meta = api(path)
+          want = p['digest'].removeprefix('sha256:')
+
+          check(re.fullmatch('[0-9a-f]{64}', want), 'transfer digest')
+          check(
+              meta['id'] == int(p['id'])
+              and not meta['expired']
+              and meta['name'] == 'candidate-' + run + '-' + p['attempt']
+              and meta['workflow_run']['id'] == int(run)
+              and meta['workflow_run']['head_sha'] == sha
+              and 0 < meta['size_in_bytes'] <= 130*M
+              and meta['digest'] == 'sha256:' + want,
+              'artifact receipt'
+          )
+
+          with subprocess.Popen(
+              ['gh', 'api', f'repos/{repo}/{path}/zip'],
+              stdout=subprocess.PIPE
+          ) as proc:
+              raw = proc.stdout.read(130*M + 1)
+              if len(raw) > 130*M:
+                  proc.kill()
+              check(
+                  proc.wait() == 0
+                  and len(raw) <= 130*M
+                  and digest(raw) == want,
+                  'transfer'
+              )
+
+          def unpack(data, limits, canonical=False):
+              result = {}
+              rebuilt = io.BytesIO()
+
+              with zipfile.ZipFile(io.BytesIO(data)) as z, \
+                   zipfile.ZipFile(rebuilt, 'w') as copy:
+
+                  items = z.infolist()
+                  check(
+                      len(items) == len(limits)
+                      and {i.orig_filename for i in items} == set(limits),
+                      'ZIP inventory'
+                  )
+
+                  for i in items:
+                      n = i.orig_filename
+                      check(
+                          i.filename == n
+                          and not i.is_dir()
+                          and not i.flag_bits & ~0x808
+                          and stat.S_IFMT(i.external_attr >> 16)
+                              in (0, stat.S_IFREG)
+                          and not i.external_attr & 0x410
+                          and 0 < i.file_size <= limits[n]
+                          and i.compress_type in (0, 8)
+                          and (not canonical or i.compress_type == 0),
+                          n
+                      )
+
+                      with z.open(i) as stream:
+                          result[n] = stream.read(limits[n] + 1)
+
+                      check(len(result[n]) == i.file_size, n)
+
+                  if canonical:
+                      for n in sorted(result):
+                          entry = zipfile.ZipInfo(n, (2020, 1, 1, 0, 0, 0))
+                          entry.create_system = 3
+                          entry.external_attr = 0o100644 << 16
+                          copy.writestr(entry, result[n])
+
+              if canonical:
+                  check(rebuilt.getvalue() == data, 'noncanonical ZIP')
+              return result
+
+          outer = unpack(raw, {
+              'cli.zip': 128*M,
+              'build.json': 16384,
+              'cli.sha256': 4096
+          })
+          del raw
+
+          for name, key in [
+              ('cli.zip', 'archive'),
+              ('build.json', 'report'),
+              ('cli.sha256', 'sums')
+          ]:
+              check(digest(outer[name]) == p[key], name)
+
+          licenses = {
+              'acestep': '43e5610846745c687f675badd848d769c8af0a671604efe45cb1466517fd3ddb',
+              'ggml': '94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d',
+              'yyjson': '9d5ba1d29b6f58e63f8e85d00deee0179fee041f7b4f483f0a4ad5d8d898c0e3',
+              'minimp3': 'df54b02d1354386d730aeda8c39bbc96ba24416f7362cb138cd6cadaf4f22712',
+              'CC0': '6a1ee543e5282cd9061881edf462e6fdab181f328da71fc2c9a6950a80e94d01',
+              'Vulkan': 'de77307fd432b85d11a8aec8077876798c65ddbdef0182937b1f89deaddf1afa',
+              'SPIRV': 'ff04ae7e6a468587fe59434fee2e67c0e2a749b592c794b764ff80f30b94a084'
+          }
+
+          bins = e['BINARIES'].split()
+          limits = {n: 96*M for n in bins}
+          limits.update({'licenses/'+n: 65536 for n in licenses})
+          limits.update({'build.json': 16384, 'SHA256SUMS': 4096})
+
+          files = unpack(outer['cli.zip'], limits, canonical=True)
+
+          for n, h in licenses.items():
+              check(digest(files['licenses/'+n]) == h, n)
+
+          for n in bins:
+              b = files[n]
+              pos = int.from_bytes(b[60:64], 'little')
+              check(
+                  b[:2] == b'MZ'
+                  and b[pos:pos+6] == b'PE\0\0\x64\x86'
+                  and b[pos+24:pos+26] == b'\x0b\x02'
+                  and bool(b[pos+23] & 32) == n.endswith('.dll'),
+                  n
+              )
+
+          manifest = files.pop('SHA256SUMS')
+          expected = b''.join(
+              f'{digest(files[n])}  {n}\n'.encode()
+              for n in sorted(files)
+          )
+
+          check(manifest == expected, 'internal manifest')
+          check(
+              outer['cli.sha256'] == (
+                  digest(outer['cli.zip']) + '  cli.zip\n'
+                  + digest(outer['build.json']) + '  build.json\n'
+              ).encode(),
+              'external manifest'
+          )
+          check(
+              files['build.json'] == outer['build.json'],
+              'build report mismatch'
+          )
+
+          ggml = api('contents/ggml?ref=' + sha)['sha']
+          check(re.fullmatch('[0-9a-f]{40}', ggml), 'gitlink')
+
+          tools = json.loads(outer['build.json'])['tools']
+          required = set(
+              'cl linker toolset windows_sdk cmake ninja '
+              'glslc git sevenzip python'.split()
+          )
+          check(isinstance(tools, dict) and set(tools) == required, 'tools')
+
+          for k, v in tools.items():
+              check(
+                  isinstance(v, str)
+                  and len(v) <= 512
+                  and v.isprintable()
+                  and re.search(r'\d+\.\d+', v),
+                  k
+              )
+
+          options = dict(
+              CMAKE_GENERATOR='Ninja', CMAKE_BUILD_TYPE='Release',
+              CMAKE_C_COMPILER='cl', CMAKE_CXX_COMPILER='cl',
+              BUILD_SHARED_LIBS='ON', GGML_BACKEND_DL='ON',
+              GGML_CPU='ON', GGML_VULKAN='ON', GGML_CUDA='OFF',
+              GGML_CPU_ALL_VARIANTS='OFF', GGML_NATIVE='OFF', GGML_OPENMP='OFF',
+              GGML_AVX='OFF', GGML_AVX2='OFF', GGML_SSE42='OFF', GGML_BMI2='OFF',
+              CMAKE_CUDA_ARCHITECTURES='OFF', GGML_CCACHE='OFF'
+          )
+
+          info = dict(
+              repository=repo,
+              ref=e['GITHUB_REF'],
+              commit=sha,
+              ggml=ggml,
+              run=run,
+              attempt=p['attempt'],
+              target='windows-x64',
+              cmake=options,
+              runtime_dependencies=dict(
+                  declared=dict(
+                      common=['Windows x64', 'MSVC x64 runtime if dynamically linked'],
+                      vulkan=['Vulkan loader (vulkan-1.dll)', 'Compatible Vulkan driver']
+                  ),
+                  confirmed=[],
+                  status='not_verified'
+              ),
+              tools=tools,
+              sdk=e['SDK'],
+              sdk_sha256=e['SDK_HASH'],
+              spirv=e['SPIRV']
+          )
+
+          check(
+              (json.dumps(info, sort_keys=True) + '\n').encode()
+              == outer['build.json'],
+              'noncanonical provenance'
+          )
+
+          for n, data in outer.items():
+              Path(n).write_bytes(data)
+
+      - name: Attest the three validated subjects
+        id: sign
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          create-storage-record: false
+          subject-path: |
+            cli.zip
+            build.json
+            cli.sha256
+
+      - name: Verify the three signed subjects
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.sign.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+
+          test -s "$BUNDLE"
+          cp "$BUNDLE" provenance.json
+
+          for f in cli.zip build.json cli.sha256; do
+            gh attestation verify "$f" \
+              --bundle provenance.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/windows-vulkan-cli.yml" \
+              --signer-digest "$GITHUB_WORKFLOW_SHA" \
+              --source-digest "$GITHUB_SHA" \
+              --source-ref "$GITHUB_REF" \
+              --deny-self-hosted-runners \
+              --predicate-type https://slsa.dev/provenance/v1
+          done
+
+          jq -er '
+            .dsseEnvelope.payload
+            | @base64d
+            | fromjson
+            | .subject[]
+            | "\(.digest.sha256)  \(.name)"
+          ' provenance.json | LC_ALL=C sort > signed
+
+          sha256sum build.json cli.sha256 cli.zip |
+            LC_ALL=C sort | cmp - signed
+
+      - name: Upload the verified package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-vulkan-cli-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: |
+            cli.zip
+            build.json
+            cli.sha256
+            provenance.json
