@@ -205,6 +205,10 @@ static struct ggml_tensor * qwen3_build_self_attn(struct ggml_context * ctx,
     return qwen3_linear(ctx, ly->o_proj, attn);
 }
 
+// power of two that keeps the input of the down projection inside the F16 range,
+// for backends that convert src1 to F16 (the SwiGLU output of the 1.7B LM reaches ~78k)
+static const float QWEN3_DOWN_SCALE = 32.0f;
+
 // MLP: SwiGLU (fused gate+up or separate)
 static struct ggml_tensor * qwen3_build_mlp(struct ggml_context * ctx,
                                             Qwen3Layer *          ly,
@@ -220,7 +224,8 @@ static struct ggml_tensor * qwen3_build_mlp(struct ggml_context * ctx,
         struct ggml_tensor * up   = qwen3_linear(ctx, ly->up_proj, x);
         ff                        = ggml_swiglu_split(ctx, gate, up);
     }
-    return qwen3_linear(ctx, ly->down_proj, ff);
+    struct ggml_tensor * out = qwen3_linear(ctx, ly->down_proj, ggml_scale(ctx, ff, 1.0f / QWEN3_DOWN_SCALE));
+    return ggml_scale(ctx, out, QWEN3_DOWN_SCALE);
 }
 
 // Single layer: input [H, S] -> output [H, S]
