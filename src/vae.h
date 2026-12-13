@@ -383,6 +383,8 @@ static int vae_ggml_compute(VAEGGML *     m,
             ggml_backend_sched_reset(m->sched);
             ggml_free(m->graph_ctx);
             free(m->graph_buf);
+            m->graph_ctx = NULL;
+            m->graph_buf = NULL;
         }
 
         // Graph context (generous fixed allocation)

@@ -191,6 +191,8 @@ static int vae_enc_compute(VAEEncoder *  m,
             ggml_backend_sched_reset(m->sched);
             ggml_free(m->graph_ctx);
             free(m->graph_buf);
+            m->graph_ctx = NULL;
+            m->graph_buf = NULL;
         }
 
         size_t ctx_size = ggml_tensor_overhead() * 1024 + ggml_graph_overhead_custom(8192, false);
