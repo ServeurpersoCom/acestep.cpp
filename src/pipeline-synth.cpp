@@ -283,7 +283,9 @@ static int run_tail(AceSynth *         ctx,
                     int                batch_n,
                     SynthState &       s,
                     bool (*cancel)(void *),
-                    void * cancel_data) {
+                    void *        cancel_data,
+                    const float * init_noise,
+                    int           init_noise_T) {
     if (ops_resolve_params(ctx, reqs, batch_n, s) != 0) {
         return -1;
     }
@@ -298,7 +300,9 @@ static int run_tail(AceSynth *         ctx,
         return -1;
     }
     ops_build_context_silence(ctx, batch_n, s);
-    ops_init_noise(ctx, reqs, batch_n, s);
+    if (ops_init_noise(ctx, reqs, batch_n, s, init_noise, init_noise_T) != 0) {
+        return -1;
+    }
     if (ops_dit_generate(ctx, batch_n, s, cancel, cancel_data) != 0) {
         return -1;
     }
@@ -315,7 +319,9 @@ static AceSynthJob * run_text2music(AceSynth *         ctx,
                                     int                ref_T_latent,
                                     int                batch_n,
                                     bool (*cancel)(void *),
-                                    void * cancel_data) {
+                                    void *        cancel_data,
+                                    const float * init_noise,
+                                    int           init_noise_T) {
     AceSynthJob * job    = alloc_job(ctx, reqs, batch_n);
     SynthState &  s      = job->state;
     // audio_codes from the LM produce a latent context; empty codes fall back
@@ -328,7 +334,7 @@ static AceSynthJob * run_text2music(AceSynth *         ctx,
         delete job;
         return NULL;
     }
-    if (run_tail(ctx, reqs, batch_n, s, cancel, cancel_data) != 0) {
+    if (run_tail(ctx, reqs, batch_n, s, cancel, cancel_data, init_noise, init_noise_T) != 0) {
         delete job;
         return NULL;
     }
@@ -349,7 +355,9 @@ static AceSynthJob * run_cover(AceSynth *         ctx,
                                int                ref_T_latent,
                                int                batch_n,
                                bool (*cancel)(void *),
-                               void * cancel_data) {
+                               void *        cancel_data,
+                               const float * init_noise,
+                               int           init_noise_T) {
     bool have_src = (src_audio && src_len > 0) || (src_latents && src_T_latent > 0);
     if (!have_src) {
         fprintf(stderr, "[Synth-Run] ERROR: task 'cover' requires source audio or latents\n");
@@ -371,7 +379,7 @@ static AceSynthJob * run_cover(AceSynth *         ctx,
     s.noise_blend_latents = s.cover_latents;
     ops_fsq_roundtrip(ctx, s);
 
-    if (run_tail(ctx, reqs, batch_n, s, cancel, cancel_data) != 0) {
+    if (run_tail(ctx, reqs, batch_n, s, cancel, cancel_data, init_noise, init_noise_T) != 0) {
         delete job;
         return NULL;
     }
@@ -393,7 +401,9 @@ static AceSynthJob * run_cover_nofsq(AceSynth *         ctx,
                                      int                ref_T_latent,
                                      int                batch_n,
                                      bool (*cancel)(void *),
-                                     void * cancel_data) {
+                                     void *        cancel_data,
+                                     const float * init_noise,
+                                     int           init_noise_T) {
     bool have_src = (src_audio && src_len > 0) || (src_latents && src_T_latent > 0);
     if (!have_src) {
         fprintf(stderr, "[Synth-Run] ERROR: task 'cover-nofsq' requires source audio or latents\n");
@@ -409,7 +419,7 @@ static AceSynthJob * run_cover_nofsq(AceSynth *         ctx,
         delete job;
         return NULL;
     }
-    if (run_tail(ctx, reqs, batch_n, s, cancel, cancel_data) != 0) {
+    if (run_tail(ctx, reqs, batch_n, s, cancel, cancel_data, init_noise, init_noise_T) != 0) {
         delete job;
         return NULL;
     }
@@ -432,7 +442,9 @@ static AceSynthJob * run_repaint(AceSynth *         ctx,
                                  int                ref_T_latent,
                                  int                batch_n,
                                  bool (*cancel)(void *),
-                                 void * cancel_data) {
+                                 void *        cancel_data,
+                                 const float * init_noise,
+                                 int           init_noise_T) {
     bool have_audio   = src_audio && src_len > 0;
     bool have_latents = src_latents && src_T_latent > 0;
     if (!have_audio && !have_latents) {
@@ -462,7 +474,7 @@ static AceSynthJob * run_repaint(AceSynth *         ctx,
         delete job;
         return NULL;
     }
-    if (run_tail(ctx, reqs, batch_n, s, cancel, cancel_data) != 0) {
+    if (run_tail(ctx, reqs, batch_n, s, cancel, cancel_data, init_noise, init_noise_T) != 0) {
         delete job;
         return NULL;
     }
@@ -486,7 +498,9 @@ static AceSynthJob * run_lego(AceSynth *         ctx,
                               int                ref_T_latent,
                               int                batch_n,
                               bool (*cancel)(void *),
-                              void * cancel_data) {
+                              void *        cancel_data,
+                              const float * init_noise,
+                              int           init_noise_T) {
     bool have_audio   = src_audio && src_len > 0;
     bool have_latents = src_latents && src_T_latent > 0;
     if (!have_audio && !have_latents) {
@@ -521,7 +535,7 @@ static AceSynthJob * run_lego(AceSynth *         ctx,
         delete job;
         return NULL;
     }
-    if (run_tail(ctx, reqs, batch_n, s, cancel, cancel_data) != 0) {
+    if (run_tail(ctx, reqs, batch_n, s, cancel, cancel_data, init_noise, init_noise_T) != 0) {
         delete job;
         return NULL;
     }
@@ -541,7 +555,9 @@ static AceSynthJob * run_extract(AceSynth *         ctx,
                                  int                ref_T_latent,
                                  int                batch_n,
                                  bool (*cancel)(void *),
-                                 void * cancel_data) {
+                                 void *        cancel_data,
+                                 const float * init_noise,
+                                 int           init_noise_T) {
     bool have_src = (src_audio && src_len > 0) || (src_latents && src_T_latent > 0);
     if (!have_src) {
         fprintf(stderr, "[Synth-Run] ERROR: task 'extract' requires source audio or latents\n");
@@ -560,7 +576,7 @@ static AceSynthJob * run_extract(AceSynth *         ctx,
         delete job;
         return NULL;
     }
-    if (run_tail(ctx, reqs, batch_n, s, cancel, cancel_data) != 0) {
+    if (run_tail(ctx, reqs, batch_n, s, cancel, cancel_data, init_noise, init_noise_T) != 0) {
         delete job;
         return NULL;
     }
@@ -580,7 +596,9 @@ static AceSynthJob * run_complete(AceSynth *         ctx,
                                   int                ref_T_latent,
                                   int                batch_n,
                                   bool (*cancel)(void *),
-                                  void * cancel_data) {
+                                  void *        cancel_data,
+                                  const float * init_noise,
+                                  int           init_noise_T) {
     bool have_src = (src_audio && src_len > 0) || (src_latents && src_T_latent > 0);
     if (!have_src) {
         fprintf(stderr, "[Synth-Run] ERROR: task 'complete' requires source audio or latents\n");
@@ -599,7 +617,7 @@ static AceSynthJob * run_complete(AceSynth *         ctx,
         delete job;
         return NULL;
     }
-    if (run_tail(ctx, reqs, batch_n, s, cancel, cancel_data) != 0) {
+    if (run_tail(ctx, reqs, batch_n, s, cancel, cancel_data, init_noise, init_noise_T) != 0) {
         delete job;
         return NULL;
     }
@@ -621,37 +639,40 @@ AceSynthJob * ace_synth_job_run_dit(AceSynth *         ctx,
                                     int                ref_T_latent,
                                     int                batch_n,
                                     bool (*cancel)(void *),
-                                    void * cancel_data) {
+                                    void *        cancel_data,
+                                    const float * init_noise,
+                                    int           init_noise_T) {
     if (!ctx || !reqs || batch_n < 1 || batch_n > 9) {
         return NULL;
     }
     const std::string & task = reqs[0].task_type;
     if (task == TASK_TEXT2MUSIC) {
-        return run_text2music(ctx, reqs, ref_audio, ref_len, ref_latents, ref_T_latent, batch_n, cancel, cancel_data);
+        return run_text2music(ctx, reqs, ref_audio, ref_len, ref_latents, ref_T_latent, batch_n, cancel, cancel_data,
+                              init_noise, init_noise_T);
     }
     if (task == TASK_COVER) {
         return run_cover(ctx, reqs, src_audio, src_len, src_latents, src_T_latent, ref_audio, ref_len, ref_latents,
-                         ref_T_latent, batch_n, cancel, cancel_data);
+                         ref_T_latent, batch_n, cancel, cancel_data, init_noise, init_noise_T);
     }
     if (task == TASK_COVER_NOFSQ) {
         return run_cover_nofsq(ctx, reqs, src_audio, src_len, src_latents, src_T_latent, ref_audio, ref_len,
-                               ref_latents, ref_T_latent, batch_n, cancel, cancel_data);
+                               ref_latents, ref_T_latent, batch_n, cancel, cancel_data, init_noise, init_noise_T);
     }
     if (task == TASK_REPAINT) {
         return run_repaint(ctx, reqs, src_audio, src_len, src_latents, src_T_latent, ref_audio, ref_len, ref_latents,
-                           ref_T_latent, batch_n, cancel, cancel_data);
+                           ref_T_latent, batch_n, cancel, cancel_data, init_noise, init_noise_T);
     }
     if (task == TASK_LEGO) {
         return run_lego(ctx, reqs, src_audio, src_len, src_latents, src_T_latent, ref_audio, ref_len, ref_latents,
-                        ref_T_latent, batch_n, cancel, cancel_data);
+                        ref_T_latent, batch_n, cancel, cancel_data, init_noise, init_noise_T);
     }
     if (task == TASK_EXTRACT) {
         return run_extract(ctx, reqs, src_audio, src_len, src_latents, src_T_latent, ref_audio, ref_len, ref_latents,
-                           ref_T_latent, batch_n, cancel, cancel_data);
+                           ref_T_latent, batch_n, cancel, cancel_data, init_noise, init_noise_T);
     }
     if (task == TASK_COMPLETE) {
         return run_complete(ctx, reqs, src_audio, src_len, src_latents, src_T_latent, ref_audio, ref_len, ref_latents,
-                            ref_T_latent, batch_n, cancel, cancel_data);
+                            ref_T_latent, batch_n, cancel, cancel_data, init_noise, init_noise_T);
     }
     fprintf(stderr, "[Synth-Run] ERROR: unknown task_type '%s'\n", task.c_str());
     return NULL;

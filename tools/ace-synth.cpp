@@ -6,6 +6,7 @@
 
 #include "audio-io.h"
 #include "backend.h"
+#include "init-noise.h"
 #include "model-registry.h"
 #include "model-store.h"
 #include "pipeline-synth.h"
@@ -43,6 +44,7 @@ static void usage(const char * prog) {
             "  --no-fa                 Disable flash attention\n"
             "  --no-batch-cfg          Split DiT CFG into two separate forwards\n"
             "  --clamp-fp16            Clamp hidden states to FP16 range\n"
+            "  --init-noise <path>     External initial latent noise (raw f32 [T, 64], batch=1)\n"
             "  --dump <dir>            Dump intermediate tensors\n",
             prog, d.vae_chunk, d.vae_overlap);
 }
@@ -61,9 +63,10 @@ int main(int argc, char ** argv) {
     std::vector<const char *> request_paths;
     const char *              models_dir     = NULL;
     const char *              adapters_dir   = NULL;
-    const char *              src_audio_path = NULL;
-    const char *              ref_audio_path = NULL;
-    const char *              dump_dir       = NULL;
+    const char *              src_audio_path  = NULL;
+    const char *              ref_audio_path  = NULL;
+    const char *              init_noise_path = NULL;
+    const char *              dump_dir        = NULL;
     const char *              device         = NULL;
     bool                      use_fa         = true;
     bool                      use_batch_cfg  = true;
@@ -95,6 +98,8 @@ int main(int argc, char ** argv) {
             use_batch_cfg = false;
         } else if (!strcmp(argv[i], "--clamp-fp16")) {
             clamp_fp16 = true;
+        } else if (!strcmp(argv[i], "--init-noise") && i + 1 < argc) {
+            init_noise_path = argv[++i];
         } else if (!strcmp(argv[i], "--vae-chunk") && i + 1 < argc) {
             vae_chunk = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--vae-overlap") && i + 1 < argc) {
@@ -296,12 +301,41 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "[Ace-Synth] Batch: %d track(s) from %d request(s)\n", total_alloc, batch_n);
     }
 
+    // Optional external initial noise (raw f32 [T, 64] time-major, single-track only).
+    // Validated before model/DiT execution so invalid inputs fail explicitly.
+    std::vector<float> init_noise_vec;
+    int                init_noise_T = 0;
+    if (init_noise_path) {
+        if (total_alloc != 1) {
+            fprintf(stderr, "[Ace-Synth] FATAL: --init-noise requires batch=1 (got %d tracks)\n", total_alloc);
+            free(src_interleaved);
+            free(ref_interleaved);
+            ace_synth_free(ctx);
+            store_free(store);
+            return 1;
+        }
+        std::string err;
+        if (!init_noise_load_file(init_noise_path, INIT_NOISE_CHANNELS, INIT_NOISE_MAX_FRAMES, init_noise_vec,
+                                  &init_noise_T, &err)) {
+            fprintf(stderr, "[Ace-Synth] FATAL: %s\n", err.c_str());
+            free(src_interleaved);
+            free(ref_interleaved);
+            ace_synth_free(ctx);
+            store_free(store);
+            return 1;
+        }
+        fprintf(stderr, "[Ace-Synth] Initial noise: %s (%d frames, fnv1a=0x%016llx)\n", init_noise_path, init_noise_T,
+                (unsigned long long) init_noise_fnv1a64(init_noise_vec.data(), init_noise_vec.size()));
+    }
+
     // Two-phase run: DiT resident for all groups, then VAE for all jobs.
     // The CLI does not expose latent IO yet: source and reference are always
     // audio, latent capture is disabled. The server reuses this runner with
     // the full feature.
-    const int rc = synth_batch_run(ctx, groups, src_interleaved, src_len, NULL, 0, ref_interleaved, ref_len, NULL, 0,
-                                   all_audio.data());
+    const float * init_noise_ptr = init_noise_vec.empty() ? NULL : init_noise_vec.data();
+    const int     rc =
+        synth_batch_run(ctx, groups, src_interleaved, src_len, NULL, 0, ref_interleaved, ref_len, NULL, 0,
+                        all_audio.data(), nullptr, nullptr, nullptr, init_noise_ptr, init_noise_T);
     if (rc != 0) {
         fprintf(stderr, "[Ace-Synth] ERROR: batch run failed\n");
         for (auto & a : all_audio) {

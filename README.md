@@ -122,7 +122,11 @@ The server exposes four POST endpoints and two GET endpoints:
 **POST /synth** - Render audio codes into MP3 or WAV (selected by the
 `output_format` field in the request JSON). Accepts JSON or multipart
 (with source audio or pre-encoded latents for cover/repaint modes; latents
-win over audio when both are sent on the same side).
+win over audio when both are sent on the same side). An optional `init_noise`
+multipart binary part (raw little-endian float32 `[T, 64]` time-major,
+single-track `batch=1` only) overrides initial DiT noise `x_1` independently
+of `seed` (accepts padded `T` or unpadded `T_unpadded` before `patch_size`
+alignment, zero-padded to `T`).
 
 **POST /understand** - Reverse pipeline: audio in, metadata + lyrics + codes out.
 Multipart only (source audio or pre-encoded latents required, optional request JSON for params).
@@ -160,11 +164,21 @@ For scripting without the server, `ace-lm` and `ace-synth` work as a pipe:
     --models models \
     --request /tmp/request.json
 
-# DiT + VAE render to audio
+# DiT + VAE render to audio (optionally overriding initial x_1 noise)
 ./build/ace-synth \
     --models models \
-    --request /tmp/request0.json
+    --request /tmp/request0.json \
+    --init-noise /tmp/init_noise.f32
 ```
+
+When `--init-noise <path>` is passed to `ace-synth` (or multipart part
+`init_noise` to `POST /synth`), the file must be raw little-endian float32
+`[T, 64]` time-major (`batch=1`), matching either padded `T` or unpadded
+`T_unpadded` before `patch_size` alignment (trailing alignment frames are
+zero-padded). Initial `x_1` is taken verbatim independently of `seed`, while
+`cover_noise_strength` blending and `sde` solver step renoising continue to
+operate normally. Invalid sizes or non-finite values fail explicitly without
+falling back to Philox.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full JSON reference,
 task types, batching, and understand pipeline.
