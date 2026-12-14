@@ -21,17 +21,11 @@ def log(tag, msg):
     print("[%s] %s" % (tag, msg), file=sys.stderr, flush=True)
 
 
-def f32_to_bf16_rne(arr_u32):
-    """Convert IEEE-754 float32 bit patterns (uint32) to BF16 (uint16) using round-to-nearest-even.
+_RNE_CHUNK_ELEMS = 1 << 20
 
-    - Finite values (normal, subnormal, signed zeros, overflow to +-Inf): exact IEEE-754 RNE
-      matching torch.float32 -> torch.bfloat16.
-    - +-Inf: preserved exact (0x7F80 / 0xFF80).
-    - NaN: forced quiet NaN ((u32 >> 16) | 0x0040) so NaNs whose payload lies only in the
-      lower 16 mantissa bits never collapse into Inf.
-    - Non-finite inputs are masked before integer addition so uint32 addition never overflows.
-    """
-    u32 = np.asarray(arr_u32, dtype=np.uint32)
+
+def _f32_to_bf16_rne_chunk(u32):
+    """Apply IEEE-754 RNE conversion on a single contiguous uint32 chunk."""
     abs_u32 = u32 & np.uint32(0x7FFFFFFF)
     is_nan = abs_u32 > np.uint32(0x7F800000)
     is_inf = abs_u32 == np.uint32(0x7F800000)
@@ -45,6 +39,35 @@ def f32_to_bf16_rne(arr_u32):
         out = np.where(is_inf, (u32 >> np.uint32(16)).astype(np.uint16), out)
     if np.any(is_nan):
         out = np.where(is_nan, ((u32 >> np.uint32(16)) | np.uint32(0x0040)).astype(np.uint16), out)
+    return out
+
+
+def f32_to_bf16_rne(arr_u32, chunk_elems=_RNE_CHUNK_ELEMS):
+    """Convert IEEE-754 float32 bit patterns (uint32) to BF16 (uint16) using round-to-nearest-even.
+
+    - Finite values (normal, subnormal, signed zeros, overflow to +-Inf): exact IEEE-754 RNE
+      matching torch.float32 -> torch.bfloat16.
+    - +-Inf: preserved exact (0x7F80 / 0xFF80).
+    - NaN: forced quiet NaN ((u32 >> 16) | 0x0040) so NaNs whose payload lies only in the
+      lower 16 mantissa bits never collapse into Inf.
+    - Non-finite inputs are masked before integer addition so uint32 addition never overflows.
+    - Processes arrays larger than chunk_elems in bounded chunks without mutating the input.
+    """
+    if chunk_elems <= 0:
+        raise ValueError("chunk_elems must be positive")
+    raw = np.asarray(arr_u32)
+    if raw.ndim == 0 or raw.size <= chunk_elems:
+        return _f32_to_bf16_rne_chunk(np.asarray(raw, dtype=np.uint32))
+
+    out = np.empty(raw.shape, dtype=np.uint16)
+    out_flat = out.ravel()
+    src_flat = raw.ravel() if raw.flags["C_CONTIGUOUS"] else raw.flat
+    total = raw.size
+    for start in range(0, total, chunk_elems):
+        end = min(start + chunk_elems, total)
+        out_flat[start:end] = _f32_to_bf16_rne_chunk(
+            np.asarray(src_flat[start:end], dtype=np.uint32)
+        )
     return out
 
 
