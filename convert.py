@@ -20,6 +20,34 @@ BF16 = gguf.GGMLQuantizationType.BF16
 def log(tag, msg):
     print("[%s] %s" % (tag, msg), file=sys.stderr, flush=True)
 
+
+def f32_to_bf16_rne(arr_u32):
+    """Convert IEEE-754 float32 bit patterns (uint32) to BF16 (uint16) using round-to-nearest-even.
+
+    - Finite values (normal, subnormal, signed zeros, overflow to +-Inf): exact IEEE-754 RNE
+      matching torch.float32 -> torch.bfloat16.
+    - +-Inf: preserved exact (0x7F80 / 0xFF80).
+    - NaN: forced quiet NaN ((u32 >> 16) | 0x0040) so NaNs whose payload lies only in the
+      lower 16 mantissa bits never collapse into Inf.
+    - Non-finite inputs are masked before integer addition so uint32 addition never overflows.
+    """
+    u32 = np.asarray(arr_u32, dtype=np.uint32)
+    abs_u32 = u32 & np.uint32(0x7FFFFFFF)
+    is_nan = abs_u32 > np.uint32(0x7F800000)
+    is_inf = abs_u32 == np.uint32(0x7F800000)
+    is_special = is_nan | is_inf
+
+    finite_u32 = np.where(is_special, np.uint32(0), u32)
+    lsb = (finite_u32 >> np.uint32(16)) & np.uint32(1)
+    out = ((finite_u32 + np.uint32(0x7FFF) + lsb) >> np.uint32(16)).astype(np.uint16)
+
+    if np.any(is_inf):
+        out = np.where(is_inf, (u32 >> np.uint32(16)).astype(np.uint16), out)
+    if np.any(is_nan):
+        out = np.where(is_nan, ((u32 >> np.uint32(16)) | np.uint32(0x0040)).astype(np.uint16), out)
+    return out
+
+
 # Safetensors reader
 def read_sf_header(path):
     with open(path, "rb") as f:
@@ -145,9 +173,9 @@ def add_tensors_from_sf(w, sf_path, tag, model_type):
                 arr = np.frombuffer(raw, dtype=np.float16).reshape(shape)
                 w.add_tensor(name, arr)
             elif dtype_str == "F32":
-                # convert F32 to BF16: truncate lower 16 mantissa bits
-                arr = np.frombuffer(raw, dtype=np.uint32).reshape(shape)
-                arr = (arr >> 16).astype(np.uint16)
+                # convert F32 to BF16 using IEEE-754 round-to-nearest-even (RNE)
+                arr = np.frombuffer(raw, dtype="<u4").reshape(shape)
+                arr = f32_to_bf16_rne(arr)
                 w.add_tensor(name, arr, raw_dtype=BF16)
                 nbytes = nbytes // 2  # actual stored size
             else:
