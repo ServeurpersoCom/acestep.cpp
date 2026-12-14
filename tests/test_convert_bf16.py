@@ -295,6 +295,70 @@ class TestF32ToBF16RNE(unittest.TestCase):
             lm_names = {t.name for t in lm_reader.tensors}
             self.assertIn("model.embed_tokens.weight", lm_names)
 
+    def test_chunk_boundaries_non_contiguous_and_non_mutation(self):
+        rng = np.random.default_rng(20261213)
+        specials = np.array(
+            [
+                0x00000000, 0x80000000, 0x00008000, 0x00018000,
+                0x007F8000, 0x3F808000, 0x3F818000, 0xBF818000,
+                0x7F7FFFFF, 0xFF7FFFFF, 0x7F800000, 0xFF800000,
+                0x7F800001, 0xFF800001, 0x7FC00000, 0xFFFFFFFF,
+            ],
+            dtype=np.uint32,
+        )
+
+        # Small chunk size boundaries: chunk-1, chunk, chunk+1, 2*chunk+13
+        chunk = 16
+        for size in (chunk - 1, chunk, chunk + 1, 2 * chunk + 13):
+            base_vals = rng.integers(0, 0x100000000, size=size, dtype=np.uint32)
+            base_vals[: min(size, len(specials))] = specials[: min(size, len(specials))]
+            base_vals.flags.writeable = False
+            snapshot = base_vals.copy()
+
+            got = convert.f32_to_bf16_rne(base_vals, chunk_elems=chunk)
+            exp = np.array([_ref_f32_to_bf16_rne_finite_u16(int(v)) for v in snapshot], dtype=np.uint16)
+            self.assertEqual(got.dtype, np.uint16)
+            self.assertEqual(got.shape, snapshot.shape)
+            np.testing.assert_array_equal(got, exp)
+            np.testing.assert_array_equal(base_vals, snapshot)
+
+        # Non-contiguous 2D slice & explicit big-endian >u4 across multiple chunks
+        mat = rng.integers(0, 0x100000000, size=(9, 10), dtype=np.uint32)
+        mat[0, ::2] = specials[:5]
+        sliced = mat[:, ::2]
+        self.assertFalse(sliced.flags["C_CONTIGUOUS"])
+        sliced_snap = sliced.copy()
+        got_nc = convert.f32_to_bf16_rne(sliced, chunk_elems=chunk)
+        exp_nc = np.array([[_ref_f32_to_bf16_rne_finite_u16(int(v)) for v in row] for row in sliced_snap], dtype=np.uint16)
+        self.assertEqual(got_nc.shape, sliced.shape)
+        np.testing.assert_array_equal(got_nc, exp_nc)
+        np.testing.assert_array_equal(sliced, sliced_snap)
+
+        be_arr = mat.astype(">u4")
+        be_arr.flags.writeable = False
+        got_be = convert.f32_to_bf16_rne(be_arr, chunk_elems=chunk)
+        exp_be = np.array([[_ref_f32_to_bf16_rne_finite_u16(int(v)) for v in row] for row in mat], dtype=np.uint16)
+        np.testing.assert_array_equal(got_be, exp_be)
+
+        # Default chunk boundary (_RNE_CHUNK_ELEMS + 7) + non-mutation
+        default_chunk = convert._RNE_CHUNK_ELEMS
+        large = rng.integers(0, 0x100000000, size=default_chunk + 7, dtype=np.uint32)
+        large[: len(specials)] = specials
+        large[-len(specials) :] = specials
+        large.flags.writeable = False
+        got_large = convert.f32_to_bf16_rne(large)
+        self.assertEqual(got_large.shape, large.shape)
+        self.assertEqual(got_large.dtype, np.uint16)
+        exp_head = np.array([_ref_f32_to_bf16_rne_finite_u16(int(v)) for v in large[:32]], dtype=np.uint16)
+        exp_tail = np.array([_ref_f32_to_bf16_rne_finite_u16(int(v)) for v in large[-32:]], dtype=np.uint16)
+        exp_mid = np.array(
+            [_ref_f32_to_bf16_rne_finite_u16(int(v)) for v in large[default_chunk - 8 : default_chunk + 7]],
+            dtype=np.uint16,
+        )
+        np.testing.assert_array_equal(got_large[:32], exp_head)
+        np.testing.assert_array_equal(got_large[-32:], exp_tail)
+        np.testing.assert_array_equal(got_large[default_chunk - 8 : default_chunk + 7], exp_mid)
+
 
 if __name__ == "__main__":
     unittest.main()
