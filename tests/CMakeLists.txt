@@ -17,7 +17,7 @@ target_link_libraries(test-lm-prompt PRIVATE acestep-core)
 link_ggml_backends(test-lm-prompt)
 
 # test-init-noise: synthetic CPU validation of external initial noise loading,
-# padding, error handling, and default Philox parity.
+# padding, LE decoding, portable temp dirs, error handling, and HTTP multipart.
 add_executable(test-init-noise test-init-noise.cpp)
-target_link_libraries(test-init-noise PRIVATE acestep-core)
+target_link_libraries(test-init-noise PRIVATE acestep-core httplib)
 link_ggml_backends(test-init-noise)

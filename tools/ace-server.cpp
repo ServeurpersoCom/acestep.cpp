@@ -37,6 +37,7 @@
 #include "pipeline-synth.h"
 #include "pipeline-understand.h"
 #include "request.h"
+#include "server-init-noise.h"
 #include "synth-batch-runner.h"
 #include "task-types.h"
 #include "vae.h"
@@ -1024,23 +1025,16 @@ static void handle_synth(const httplib::Request & req, httplib::Response & res) 
             }
         }
 
-        if (req.form.has_file("init_noise")) {
-            const auto & file = req.form.get_file("init_noise");
-            std::string  err;
-            const int    T = init_noise_validate_buffer(reinterpret_cast<const float *>(file.content.data()),
-                                                        file.content.size(), INIT_NOISE_CHANNELS, INIT_NOISE_MAX_FRAMES,
-                                                        &err);
-            if (T <= 0) {
+        if (req.form.has_file("init_noise") || req.form.has_field("init_noise")) {
+            int         noise_http_status = 400;
+            std::string err;
+            if (!server_extract_init_noise(req.form, init_noise, init_noise_T, noise_http_status, err)) {
                 free(src_interleaved);
                 free(ref_interleaved);
-                json_error(res, T == INIT_NOISE_ERR_TOO_LARGE ? 413 : 400, err.c_str());
+                json_error(res, noise_http_status, err.c_str());
                 return;
             }
-            init_noise.assign(reinterpret_cast<const float *>(file.content.data()),
-                              reinterpret_cast<const float *>(file.content.data()) +
-                                  (size_t) T * INIT_NOISE_CHANNELS);
-            init_noise_T = T;
-            fprintf(stderr, "[Server] Initial noise: %d frames (fnv1a=0x%016llx)\n", T,
+            fprintf(stderr, "[Server] Initial noise: %d frames (fnv1a=0x%016llx)\n", init_noise_T,
                     (unsigned long long) init_noise_fnv1a64(init_noise.data(), init_noise.size()));
         }
     } else {
@@ -1057,16 +1051,12 @@ static void handle_synth(const httplib::Request & req, httplib::Response & res) 
         json_error(res, 400, "Empty request");
         return;
     }
-    if (init_noise_T > 0) {
-        int expanded_batch = 0;
-        for (size_t ri = 0; ri < ace_reqs.size(); ri++) {
-            int sbs = ace_reqs[ri].synth_batch_size;
-            expanded_batch += sbs < 1 ? 1 : (sbs > 9 ? 9 : sbs);
-        }
-        if (expanded_batch != 1) {
+    {
+        std::string batch_err;
+        if (!server_validate_init_noise_batch(ace_reqs, init_noise_T, batch_err)) {
             free(src_interleaved);
             free(ref_interleaved);
-            json_error(res, 400, "init_noise requires batch size 1 (single request, synth_batch_size=1)");
+            json_error(res, 400, batch_err.c_str());
             return;
         }
     }
