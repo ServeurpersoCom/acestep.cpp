@@ -122,7 +122,15 @@ The server exposes four POST endpoints and two GET endpoints:
 **POST /synth** - Render audio codes into MP3 or WAV (selected by the
 `output_format` field in the request JSON). Accepts JSON or multipart
 (with source audio or pre-encoded latents for cover/repaint modes; latents
-win over audio when both are sent on the same side).
+win over audio when both are sent on the same side). An optional `init_noise`
+multipart binary file part (must carry a `filename` in `Content-Disposition`;
+raw IEEE-754 little-endian float32 `[T, 64]` time-major, single-track
+`batch=1` only, max 15000 frames / 3,840,000 bytes within the server's 256 MiB
+HTTP body cap) overrides initial DiT noise `x_1` independently of `seed`
+(accepts padded `T` or unpadded `T_unpadded` before `patch_size` alignment,
+zero-padded to `T`). Duplicate or malformed `init_noise` parts fail with HTTP
+400 (or 413 above 15000 frames); a model-dependent `T` mismatch fails the
+async job explicitly without falling back to Philox.
 
 **POST /understand** - Reverse pipeline: audio in, metadata + lyrics + codes out.
 Multipart only (source audio or pre-encoded latents required, optional request JSON for params).
@@ -160,11 +168,24 @@ For scripting without the server, `ace-lm` and `ace-synth` work as a pipe:
     --models models \
     --request /tmp/request.json
 
-# DiT + VAE render to audio
+# DiT + VAE render to audio (optionally overriding initial x_1 noise)
 ./build/ace-synth \
     --models models \
-    --request /tmp/request0.json
+    --request /tmp/request0.json \
+    --init-noise /tmp/init_noise.f32
 ```
+
+When `--init-noise <path>` is passed to `ace-synth` (or multipart file part
+`init_noise` to `POST /synth`), bytes are explicitly decoded as raw IEEE-754
+little-endian float32 `[T, 64]` time-major (`batch=1`, max 15000 frames),
+matching either padded `T` or unpadded `T_unpadded` before `patch_size`
+alignment (trailing alignment frames are zero-padded). Initial `x_1` is
+consumed verbatim independently of `seed`, while `cover_noise_strength`
+blending and `sde` solver step renoising continue to use `seed` normally.
+Note that cross-backend DiT denoising is not guaranteed bit-exact (hardware
+and kernel precision differ); this contract guarantees exact initial `x_1`
+injection only. Invalid sizes, duplicate/non-file parts, or non-finite values
+fail explicitly without falling back to Philox.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full JSON reference,
 task types, batching, and understand pipeline.

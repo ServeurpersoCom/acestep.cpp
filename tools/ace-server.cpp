@@ -30,12 +30,14 @@
 
 #include "audio-io.h"
 #include "backend.h"
+#include "init-noise.h"
 #include "model-registry.h"
 #include "model-store.h"
 #include "pipeline-lm.h"
 #include "pipeline-synth.h"
 #include "pipeline-understand.h"
 #include "request.h"
+#include "server-init-noise.h"
 #include "synth-batch-runner.h"
 #include "task-types.h"
 #include "vae.h"
@@ -708,6 +710,8 @@ static void synth_worker(std::shared_ptr<Job>    job,
                          int                     ref_len,
                          std::vector<float>      ref_latents,
                          int                     ref_T_latent,
+                         std::vector<float>      init_noise,
+                         int                     init_noise_T,
                          bool                    output_wav,
                          WavFormat               wav_fmt,
                          int                     peak_clip) {
@@ -827,12 +831,13 @@ static void synth_worker(std::shared_ptr<Job>    job,
     // either audio or latents (latents win when both are set per side) and
     // captures one post-DiT latent per generated track for the multipart
     // response.
-    const float *                   src_lat_ptr = src_latents.empty() ? nullptr : src_latents.data();
-    const float *                   ref_lat_ptr = ref_latents.empty() ? nullptr : ref_latents.data();
+    const float *                   src_lat_ptr    = src_latents.empty() ? nullptr : src_latents.data();
+    const float *                   ref_lat_ptr    = ref_latents.empty() ? nullptr : ref_latents.data();
+    const float *                   init_noise_ptr = init_noise.empty() ? nullptr : init_noise.data();
     std::vector<std::vector<float>> captured_latents;
     const int rc = synth_batch_run(ctx, groups, src_interleaved, src_len, src_lat_ptr, src_T_latent, ref_interleaved,
                                    ref_len, ref_lat_ptr, ref_T_latent, audio.data(), &captured_latents,
-                                   server_cancel_job, (void *) &job->cancel);
+                                   server_cancel_job, (void *) &job->cancel, init_noise_ptr, init_noise_T);
     ace_synth_free(ctx);
     free(src_interleaved);
     free(ref_interleaved);
@@ -903,6 +908,7 @@ static void synth_worker(std::shared_ptr<Job>    job,
 //     part "src_latents": pre-encoded source latents (raw f32, [T*64]), wins over "audio"
 //     part "ref_audio":   timbre reference audio (WAV or MP3), optional
 //     part "ref_latents": pre-encoded timbre latents (raw f32, [T*64]), wins over "ref_audio"
+//     part "init_noise":  external initial latent noise (raw f32, [T*64], batch=1 only)
 // output: multipart/mixed
 //   one audio part (audio/mpeg or audio/wav per request output_format) and
 //   one latent part (application/octet-stream, raw f32 [T*64]) per generated
@@ -927,6 +933,8 @@ static void handle_synth(const httplib::Request & req, httplib::Response & res) 
     int                     ref_len         = 0;
     std::vector<float>      ref_latents;
     int                     ref_T_latent = 0;
+    std::vector<float>      init_noise;
+    int                     init_noise_T = 0;
 
     if (req.is_multipart_form_data()) {
         // multipart mode: request JSON plus optional audio files or src_latents.
@@ -1016,6 +1024,19 @@ static void handle_synth(const httplib::Request & req, httplib::Response & res) 
                 }
             }
         }
+
+        if (req.form.has_file("init_noise") || req.form.has_field("init_noise")) {
+            int         noise_http_status = 400;
+            std::string err;
+            if (!server_extract_init_noise(req.form, init_noise, init_noise_T, noise_http_status, err)) {
+                free(src_interleaved);
+                free(ref_interleaved);
+                json_error(res, noise_http_status, err.c_str());
+                return;
+            }
+            fprintf(stderr, "[Server] Initial noise: %d frames (fnv1a=0x%016llx)\n", init_noise_T,
+                    (unsigned long long) init_noise_fnv1a64(init_noise.data(), init_noise.size()));
+        }
     } else {
         // plain JSON body: single object {} or array [{}, ...]
         if (!request_parse_json_array(req.body.c_str(), &ace_reqs)) {
@@ -1025,8 +1046,19 @@ static void handle_synth(const httplib::Request & req, httplib::Response & res) 
     }
 
     if (ace_reqs.empty()) {
+        free(src_interleaved);
+        free(ref_interleaved);
         json_error(res, 400, "Empty request");
         return;
+    }
+    {
+        std::string batch_err;
+        if (!server_validate_init_noise_batch(ace_reqs, init_noise_T, batch_err)) {
+            free(src_interleaved);
+            free(ref_interleaved);
+            json_error(res, 400, batch_err.c_str());
+            return;
+        }
     }
     if (ace_reqs[0].caption.empty() && ace_reqs[0].task_type != TASK_LEGO && ace_reqs[0].task_type != TASK_EXTRACT &&
         ace_reqs[0].task_type != TASK_COMPLETE) {
@@ -1053,10 +1085,11 @@ static void handle_synth(const httplib::Request & req, httplib::Response & res) 
     fprintf(stderr, "[Server] Job %s created (%d requests)\n", job->id.c_str(), (int) ace_reqs.size());
 
     work_push([job, reqs = std::move(ace_reqs), src_interleaved, src_len, src_lat = std::move(src_latents),
-               src_T_latent, ref_interleaved, ref_len, ref_lat = std::move(ref_latents), ref_T_latent, output_wav,
-               wav_fmt, peak_clip]() mutable {
+               src_T_latent, ref_interleaved, ref_len, ref_lat = std::move(ref_latents), ref_T_latent,
+               noise = std::move(init_noise), init_noise_T, output_wav, wav_fmt, peak_clip]() mutable {
         synth_worker(job, std::move(reqs), src_interleaved, src_len, std::move(src_lat), src_T_latent, ref_interleaved,
-                     ref_len, std::move(ref_lat), ref_T_latent, output_wav, wav_fmt, peak_clip);
+                     ref_len, std::move(ref_lat), ref_T_latent, std::move(noise), init_noise_T, output_wav, wav_fmt,
+                     peak_clip);
     });
 
     // return job ID immediately

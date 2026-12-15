@@ -90,6 +90,7 @@ struct SynthState {
     std::vector<int64_t> seeds;
 
     // latent dimensions
+    int T_unpadded;  // unpadded 25Hz frame count before patch_size alignment
     int T;
     int S;
     int enc_S;

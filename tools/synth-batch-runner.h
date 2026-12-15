@@ -30,6 +30,9 @@
 // latents_out: optional capture of one post-DiT latent per generated track,
 //   indexed identically to audio_out. Each entry is [T_track * 64] f32 time-major,
 //   T_track = entry.size() / 64. Pass NULL to skip the capture.
+// init_noise / init_noise_T: optional external initial latent noise [init_noise_T * 64]
+//   raw f32 time-major for single-track requests (requires n_groups == 1 and gn == 1).
+//   NULL / 0 uses Philox from each request seed.
 // Returns 0 on success, -1 on any error or cancellation.
 static int synth_batch_run(AceSynth *                             ctx,
                            std::vector<std::vector<AceRequest>> & groups,
@@ -42,12 +45,19 @@ static int synth_batch_run(AceSynth *                             ctx,
                            const float *                          ref_latents,
                            int                                    ref_T_latent,
                            AceAudio *                             audio_out,
-                           std::vector<std::vector<float>> *      latents_out = nullptr,
-                           bool (*cancel)(void *)                             = nullptr,
-                           void * cancel_data                                 = nullptr) {
+                           std::vector<std::vector<float>> *      latents_out  = nullptr,
+                           bool (*cancel)(void *)                              = nullptr,
+                           void *        cancel_data                           = nullptr,
+                           const float * init_noise                            = nullptr,
+                           int           init_noise_T                          = 0) {
     const int                  n_groups = (int) groups.size();
     std::vector<AceSynthJob *> jobs(n_groups, nullptr);
     std::vector<int>           audio_off(n_groups, 0);
+
+    if ((init_noise != nullptr || init_noise_T != 0) && n_groups != 1) {
+        fprintf(stderr, "[Synth-Batch] FATAL: external init_noise requires a single group (got %d)\n", n_groups);
+        return -1;
+    }
 
     if (latents_out) {
         latents_out->clear();
@@ -59,7 +69,8 @@ static int synth_batch_run(AceSynth *                             ctx,
     for (int g = 0; g < n_groups; g++) {
         const int gn = (int) groups[g].size();
         jobs[g] = ace_synth_job_run_dit(ctx, groups[g].data(), src_audio, src_len, src_latents, src_T_latent, ref_audio,
-                                        ref_len, ref_latents, ref_T_latent, gn, cancel, cancel_data);
+                                        ref_len, ref_latents, ref_T_latent, gn, cancel, cancel_data, init_noise,
+                                        init_noise_T);
         if (!jobs[g]) {
             for (int j = 0; j < g; j++) {
                 ace_synth_job_free(jobs[j]);

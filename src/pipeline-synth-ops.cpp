@@ -7,6 +7,7 @@
 #include "pipeline-synth-ops.h"
 
 #include "dit-sampler.h"
+#include "init-noise.h"
 #include "philox.h"
 #include "pipeline-synth-impl.h"
 #include "task-types.h"
@@ -338,9 +339,10 @@ int ops_resolve_T(const AceSynth * ctx, SynthState & s) {
         }
         s.T = (int) (s.duration * FRAMES_PER_SECOND);
     }
-    s.T     = ((s.T + ctx->meta->cfg.patch_size - 1) / ctx->meta->cfg.patch_size) * ctx->meta->cfg.patch_size;
-    s.S     = s.T / ctx->meta->cfg.patch_size;
-    s.enc_S = 0;
+    s.T_unpadded = s.T;
+    s.T          = ((s.T + ctx->meta->cfg.patch_size - 1) / ctx->meta->cfg.patch_size) * ctx->meta->cfg.patch_size;
+    s.S          = s.T / ctx->meta->cfg.patch_size;
+    s.enc_S      = 0;
 
     fprintf(stderr, "[Resolve-T] T=%d, S=%d\n", s.T, s.S);
     fprintf(stderr, "[Resolve-T] seed=%lld, steps=%d, guidance=%.1f, shift=%.1f, duration=%.1fs\n",
@@ -770,17 +772,38 @@ void ops_build_context_silence(const AceSynth * ctx, int batch_n, SynthState & s
     }
 }
 
-void ops_init_noise(const AceSynth * ctx, const AceRequest * reqs, int batch_n, SynthState & s) {
-    // Generate N s.noise samples (Philox4x32-10, matches torch.randn on CUDA with bf16).
-    // Each batch item uses its own seed from the request.
-    s.noise.resize(batch_n * s.Oc * s.T);
+int ops_init_noise(const AceSynth *   ctx,
+                   const AceRequest * reqs,
+                   int                batch_n,
+                   SynthState &       s,
+                   const float *      init_noise,
+                   int                init_noise_T) {
+    // Generate N s.noise samples (Philox4x32-10, matches torch.randn on CUDA with bf16),
+    // or use caller-supplied external initial noise when provided (batch_n == 1).
     s.seeds.resize(batch_n);
     for (int b = 0; b < batch_n; b++) {
-        float * dst = s.noise.data() + b * s.Oc * s.T;
-        s.seeds[b]  = reqs[b].seed;
-        philox_randn(reqs[b].seed, dst, s.Oc * s.T, /*bf16_round=*/true);
-        fprintf(stderr, "[Init-Noise Batch%d] Philox noise seed=%lld, [%d, %d] solver=%s\n", b,
-                (long long) reqs[b].seed, s.T, s.Oc, s.rr.solver.c_str());
+        s.seeds[b] = reqs[b].seed;
+    }
+
+    if (init_noise != nullptr || init_noise_T != 0) {
+        int         zpad = 0;
+        std::string err;
+        if (init_noise_prepare(init_noise, init_noise_T, s.T_unpadded, s.T, s.Oc, batch_n, s.noise, &zpad, &err) != 0) {
+            fprintf(stderr, "[Init-Noise] FATAL: %s\n", err.c_str());
+            return -1;
+        }
+        const uint64_t fnv = init_noise_fnv1a64(s.noise.data(), s.noise.size());
+        fprintf(stderr,
+                "[Init-Noise Batch0] External noise: T_in=%d -> T=%d (zpad=%d), [%d, %d] fnv1a=0x%016llx solver=%s\n",
+                init_noise_T, s.T, zpad, s.T, s.Oc, (unsigned long long) fnv, s.rr.solver.c_str());
+    } else {
+        s.noise.resize((size_t) batch_n * s.Oc * s.T);
+        for (int b = 0; b < batch_n; b++) {
+            float * dst = s.noise.data() + (size_t) b * s.Oc * s.T;
+            philox_randn(reqs[b].seed, dst, s.Oc * s.T, /*bf16_round=*/true);
+            fprintf(stderr, "[Init-Noise Batch%d] Philox noise seed=%lld, [%d, %d] solver=%s\n", b,
+                    (long long) reqs[b].seed, s.T, s.Oc, s.rr.solver.c_str());
+        }
     }
 
     // cover_noise_strength: blend initial noise with clean source latents.
@@ -835,6 +858,7 @@ void ops_init_noise(const AceSynth * ctx, const AceRequest * reqs, int batch_n, 
 
     fprintf(stderr, "[Init-Noise] Starting: T=%d, S=%d, enc_S=%d, steps=%d, batch=%d%s\n", s.T, s.S, s.enc_S,
             s.num_steps, batch_n, s.use_source_context ? " (cover)" : "");
+    return 0;
 }
 
 int ops_dit_generate(const AceSynth * ctx, int batch_n, SynthState & s, bool (*cancel)(void *), void * cancel_data) {

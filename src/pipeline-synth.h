@@ -60,6 +60,10 @@ AceSynth * ace_synth_load(ModelStore * store, const AceSynthParams * params);
 //   pass is skipped. Mutually exclusive per side: when both audio and latents
 //   are provided for the same side, latents win and audio is ignored.
 // batch_n: number of requests (1..9).
+// init_noise / init_noise_T: optional external initial latent noise [init_noise_T * 64]
+//   raw f32 time-major, overriding Philox x_1 independently of seed (batch_n == 1 only).
+//   init_noise_T must equal padded T or unpadded T_unpadded (zero-padded to T).
+//   NULL / 0 uses Philox from reqs[b].seed. Fails without fallback on invalid size/NaN/Inf.
 // cancel/cancel_data: abort callback, polled between DiT steps. NULL = never cancel.
 // Returns NULL on error or cancellation.
 AceSynthJob * ace_synth_job_run_dit(AceSynth *         ctx,
@@ -74,7 +78,9 @@ AceSynthJob * ace_synth_job_run_dit(AceSynth *         ctx,
                                     int                ref_T_latent,
                                     int                batch_n,
                                     bool (*cancel)(void *) = nullptr,
-                                    void * cancel_data     = nullptr);
+                                    void *        cancel_data  = nullptr,
+                                    const float * init_noise   = nullptr,
+                                    int           init_noise_T = 0);
 
 // Access the post-DiT denoised latent for one track of the job, owned by the
 // job and valid until ace_synth_job_free. Layout is flat [T_latent * 64] f32
