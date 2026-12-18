@@ -6,6 +6,7 @@
 // qwen3.h, qwen3-lm.h, cond.h, dit.h, vae.h.
 
 #include "ggml-backend.h"
+#include "ggml-ik-compat.h"
 
 #include <cstdio>
 #include <cstdlib>

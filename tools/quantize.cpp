@@ -24,6 +24,7 @@
 
 #include "ggml.h"
 #include "gguf.h"
+#include "ggml-ik-compat.h"
 #include "version.h"
 
 // Quant variant: base type + optional bump rules for important tensors
@@ -322,11 +323,7 @@ int main(int argc, char ** argv) {
     }
 
     // Write metadata only (header + tensor info, no data)
-    bool ok = gguf_write_to_file(out, out_path, true);
-    if (!ok) {
-        fprintf(stderr, "[Quantize] Failed to write metadata %s\n", out_path);
-        return 1;
-    }
+    gguf_write_to_file(out, out_path, true);
 
     // Stream tensor data one at a time (low memory)
     FILE * fout = fopen(out_path, "ab");

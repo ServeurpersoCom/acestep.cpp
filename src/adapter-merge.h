@@ -33,6 +33,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "ggml-ik-compat.h"
 #include "gguf-weights.h"
 #include "safetensors.h"
 #include "weight-ctx.h"
