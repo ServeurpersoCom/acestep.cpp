@@ -11,6 +11,7 @@
 #include "backend.h"
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "ggml-ik-compat.h"
 #include "gguf-weights.h"
 
 #include <cmath>

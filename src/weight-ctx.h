@@ -12,6 +12,7 @@
 
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "ggml-ik-compat.h"
 
 #include <cstddef>
 #include <cstdio>

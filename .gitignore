@@ -11,3 +11,5 @@ adapters/*.safetensors
 __pycache__/
 node_modules/
 tools/webui/dist/
+build_ik/
+build_stock/

@@ -6,6 +6,7 @@
 // every decode step instead of thrashing on fresh allocations.
 
 #include "ggml.h"
+#include "ggml-ik-compat.h"
 
 #include <cstddef>
 #include <cstdio>

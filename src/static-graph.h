@@ -2,6 +2,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "ggml-ik-compat.h"
 
 struct StaticGraph {
     ggml_gallocr_t galloc          = nullptr;

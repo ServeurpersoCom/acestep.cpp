@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.14...3.28)
 project(acestep-ggml LANGUAGES C CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # version.h: embed git commit hash into all binaries.
@@ -57,6 +57,20 @@ if(NOT DEFINED GGML_CUDA_GRAPHS)
     set(GGML_CUDA_GRAPHS_DEFAULT ON)
 endif()
 set(GGML_SOURCE_DIR "${CMAKE_SOURCE_DIR}/ggml" CACHE PATH "ggml source tree")
+
+# Detect ik_llama ggml fork (has IQK FA kernels that stock ggml lacks)
+if (EXISTS "${GGML_SOURCE_DIR}/src/iqk/iqk_flash_attn.cpp")
+    set(ACESTEP_GGML_IK_LLAMA TRUE)
+    add_compile_definitions(AUDIOCPP_GGML_IK_LLAMA)
+    # ik_llama bakes gguf into ggml.h; create a shim so #include "gguf.h" works.
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/gguf.h"
+        "// gguf.h shim for ik_llama (gguf is baked into ggml.h)\n#pragma once\n#include <ggml.h>\n")
+    message(STATUS "Detected ik_llama ggml fork - compatibility mode enabled")
+else()
+    message(STATUS "Using stock ggml (not ik_llama fork). For CPU performance, consider: "
+                   "-DGGML_SOURCE_DIR=/path/to/ik_llama.cpp/ggml")
+endif()
+
 add_subdirectory(${GGML_SOURCE_DIR} ggml)
 
 # cpp-httplib (HTTP server library, used by ace-server)
