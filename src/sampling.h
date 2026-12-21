@@ -132,6 +132,84 @@ static int sample_top_k_p(float * logits, int V, float temperature, float top_p,
     return 0;
 }
 
+// Phase 2 audio code sampling on the legal FSQ support:
+//   compact_buf[0]       = TOKEN_IM_END (EOS)
+//   compact_buf[1..N]    = valid FSQ audio codes [AUDIO_CODE_BASE .. AUDIO_CODE_BASE + N)
+// where N <= AUDIO_CODE_FSQ_COUNT (64000).
+// Works with both full-vocab logits (prefill / full lm_head) and partial lm_head_phase2 logits.
+// Applies targeted CFG only on the legal support, rejects invalid bounds, NaN/+Inf in the
+// legal support, or empty (all -Inf) support (fail-closed, returning -1).
+static int sample_phase2_audio_token(const float *        cond,
+                                     const float *        uncond,
+                                     int                  logit_len,
+                                     int                  eos_idx,
+                                     int                  code_offset,
+                                     int                  n_codes,
+                                     float                cfg_scale,
+                                     float                temperature,
+                                     float                top_p,
+                                     int                  top_k,
+                                     std::mt19937 &       rng,
+                                     std::vector<float> & compact_buf) {
+    if (!cond || logit_len <= 0 || n_codes <= 0 || n_codes > AUDIO_CODE_FSQ_COUNT) {
+        return -1;
+    }
+    if (eos_idx < 0 || eos_idx >= logit_len) {
+        return -1;
+    }
+    if (code_offset < 0 || code_offset + n_codes > logit_len) {
+        return -1;
+    }
+
+    const int compact_V = n_codes + 1;
+    compact_buf.resize(compact_V);
+
+    int   finite_count = 0;
+    float eos_val      = uncond ? (uncond[eos_idx] + cfg_scale * (cond[eos_idx] - uncond[eos_idx])) : cond[eos_idx];
+    if (std::isnan(eos_val) || (std::isinf(eos_val) && eos_val > 0.0f)) {
+        return -1;
+    }
+    if (std::isfinite(eos_val)) {
+        finite_count++;
+    }
+    compact_buf[0] = eos_val;
+
+    if (uncond) {
+        for (int c = 0; c < n_codes; c++) {
+            const int idx = code_offset + c;
+            float     val = uncond[idx] + cfg_scale * (cond[idx] - uncond[idx]);
+            if (std::isnan(val) || (std::isinf(val) && val > 0.0f)) {
+                return -1;
+            }
+            if (std::isfinite(val)) {
+                finite_count++;
+            }
+            compact_buf[c + 1] = val;
+        }
+    } else {
+        for (int c = 0; c < n_codes; c++) {
+            float val = cond[code_offset + c];
+            if (std::isnan(val) || (std::isinf(val) && val > 0.0f)) {
+                return -1;
+            }
+            if (std::isfinite(val)) {
+                finite_count++;
+            }
+            compact_buf[c + 1] = val;
+        }
+    }
+
+    if (finite_count == 0) {
+        return -1;
+    }
+
+    int compact_tok = sample_top_k_p(compact_buf.data(), compact_V, temperature, top_p, top_k, rng);
+    if (compact_tok < 0 || compact_tok > n_codes) {
+        return -1;
+    }
+    return (compact_tok == 0) ? TOKEN_IM_END : (AUDIO_CODE_BASE + compact_tok - 1);
+}
+
 // BPE decode (token IDs -> text).
 // Skips audio code tokens, im_start/end. Expands think tags to text.
 static std::string bpe_decode(const BPETokenizer & bpe, const std::vector<int> & ids) {
