@@ -17,8 +17,14 @@
 #define TOKEN_IM_END     151645
 #define TOKEN_THINK      151667
 #define TOKEN_THINK_END  151668
-#define AUDIO_CODE_BASE  151669
-#define AUDIO_CODE_COUNT 65535
+#define AUDIO_CODE_BASE      151669
+#define AUDIO_CODE_COUNT     65535
+// Valid FSQ codebook cardinality (8^3 * 5^3 = 64000, indices 0..63999).
+// The LM tokenizer allocates AUDIO_CODE_COUNT (65535) audio code tokens,
+// leaving 1535 excess tokens (215669..217203) outside the FSQ codebook.
+// AUDIO_CODE_COUNT remains the tokenizer span (e.g. Phase 1 FSM masking);
+// Phase 2 audio code sampling must restrict to AUDIO_CODE_FSQ_COUNT.
+#define AUDIO_CODE_FSQ_COUNT 64000
 
 // ACE-Step prompt
 struct AcePrompt {

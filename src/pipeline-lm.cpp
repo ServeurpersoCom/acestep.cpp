@@ -240,17 +240,17 @@ static std::vector<std::string> generate_phase1_batch(Qwen3LM *                 
             }
 
             // After </think>: audio code constraint unless lyrics_mode
-            if (seqs[i].codes_phase && !lyrics_mode) {
-                for (int v = TOKEN_IM_END + 1; v < AUDIO_CODE_BASE; v++) {
-                    lc[v] = -1e9f;
-                }
-            }
-
             int tok;
             if (seqs[i].codes_phase && !lyrics_mode) {
-                // Restricted sampling: only [TOKEN_IM_END..V)
-                int V_eff = V - TOKEN_IM_END;
-                tok = sample_top_k_p(lc + TOKEN_IM_END, V_eff, temperature, top_p, top_k, seqs[i].rng) + TOKEN_IM_END;
+                std::vector<float> compact_buf;
+                tok = sample_phase2_audio_token(lc, nullptr, V, TOKEN_IM_END, AUDIO_CODE_BASE, AUDIO_CODE_FSQ_COUNT,
+                                                1.0f, temperature, top_p, top_k, seqs[i].rng, compact_buf);
+                if (tok < 0) {
+                    fprintf(stderr,
+                            "[LM-Phase1] Error: invalid Phase 2 audio sampling support (V=%d, fsq=%d)\n",
+                            V, AUDIO_CODE_FSQ_COUNT);
+                    return {};
+                }
             } else {
                 tok = sample_top_k_p(lc, V, temperature, top_p, top_k, seqs[i].rng);
             }
@@ -402,32 +402,40 @@ static std::vector<std::string> run_phase2_batch(Qwen3LM *                      
 
     std::vector<BatchSeq> seqs(N);
 
+    if (V < AUDIO_CODE_BASE + AUDIO_CODE_FSQ_COUNT) {
+        fprintf(stderr, "[LM-Phase2] Error: vocab size %d < required FSQ span %d\n", V,
+                AUDIO_CODE_BASE + AUDIO_CODE_FSQ_COUNT);
+        return {};
+    }
+
+    // Compact buffer for CPU sampling (EOS token + valid FSQ audio codes 0..63999)
+    std::vector<float> compact_logits(AUDIO_CODE_FSQ_COUNT + 1);
+
     // Sample first token from per-element prefill logits (N different seeds)
     for (int i = 0; i < N; i++) {
         seqs[i].rng.seed(seeds[i]);
         seqs[i].done = false;
 
-        std::vector<float> lg(prefill_logits_vec[i]);  // copy
-        if (use_cfg) {
-            float * lu = prefill_logits_uncond_vec[i].data();
-            for (int v = 0; v < V; v++) {
-                lg[v] = lu[v] + cfg_scale * (lg[v] - lu[v]);
-            }
-        }
-        // Only audio codes + EOS (codes_phase = true from start)
-        for (int v = 0; v < AUDIO_CODE_BASE; v++) {
-            if (v != TOKEN_IM_END) {
-                lg[v] = -1e9f;
-            }
-        }
+        const float * lc = prefill_logits_vec[i].data();
+        const float * lu = use_cfg ? prefill_logits_uncond_vec[i].data() : nullptr;
 
-        int tok            = sample_top_k_p(lg.data(), V, temperature, top_p, top_k, seqs[i].rng);
+        int tok = sample_phase2_audio_token(lc, lu, V, TOKEN_IM_END, AUDIO_CODE_BASE, AUDIO_CODE_FSQ_COUNT, cfg_scale,
+                                            temperature, top_p, top_k, seqs[i].rng, compact_logits);
+        if (tok < 0) {
+            fprintf(stderr, "[LM-Phase2] Error: prefill audio sampling failed (batch=%d, V=%d, fsq=%d)\n", i, V,
+                    AUDIO_CODE_FSQ_COUNT);
+            return {};
+        }
         seqs[i].last_token = tok;
 
         if (tok == TOKEN_IM_END) {
             seqs[i].done = true;
-        } else if (tok >= AUDIO_CODE_BASE && tok < AUDIO_CODE_BASE + AUDIO_CODE_COUNT) {
+        } else if (tok >= AUDIO_CODE_BASE && tok < AUDIO_CODE_BASE + AUDIO_CODE_FSQ_COUNT) {
             seqs[i].audio_codes.push_back(tok - AUDIO_CODE_BASE);
+        } else {
+            fprintf(stderr, "[LM-Phase2] Error: illegal prefill audio token %d (valid [%d..%d])\n", tok,
+                    AUDIO_CODE_BASE, AUDIO_CODE_BASE + AUDIO_CODE_FSQ_COUNT - 1);
+            return {};
         }
     }
 
@@ -457,10 +465,6 @@ static std::vector<std::string> run_phase2_batch(Qwen3LM *                      
 
     // This array maps the compact "active" index back to the original sequence index (0 to N-1)
     std::vector<int> active_to_orig(N);
-
-    // Tiny array for CPU sampling (EOS token + Audio Codes) to prevent sorting 150,000 text logits
-    int                compact_V = AUDIO_CODE_COUNT + 1;
-    std::vector<float> compact_logits(compact_V);
 
     int n_active = N;
     for (int i = 0; i < N; i++) {
@@ -512,44 +516,33 @@ static std::vector<std::string> run_phase2_batch(Qwen3LM *                      
                                 lm_offset, lm_count);
         }
 
-        // 3. TARGETED CFG & LOGIT EXTRACTION
+        // 3. TARGETED CFG & LOGIT EXTRACTION (EOS + valid FSQ audio codes 0..63999)
         for (int a = 0; a < n_active; a++) {
             int orig_i = active_to_orig[a];  // Map back to original sequence object
 
             // Pointer to the conditional logits for THIS active sequence
-            float * lc = batch_logits.data() + (size_t) a * out_V;
+            const float * lc = batch_logits.data() + (size_t) a * out_V;
+            const float * lu = use_cfg ? (batch_logits.data() + (size_t) (n_active + a) * out_V) : nullptr;
 
-            if (use_cfg) {
-                // Pointer to the unconditional logits (offset by n_active)
-                float * lu = batch_logits.data() + (size_t) (n_active + a) * out_V;
-
-                // Targeted CFG Math: Only apply it to EOS + Audio Codes. Skip the 150,000 text tokens!
-                lc[eos_idx] = lu[eos_idx] + cfg_scale * (lc[eos_idx] - lu[eos_idx]);  // EOS token
-                for (int c = 0; c < AUDIO_CODE_COUNT; c++) {
-                    int idx = code_offset + c;
-                    lc[idx] = lu[idx] + cfg_scale * (lc[idx] - lu[idx]);
-                }
+            int tok = sample_phase2_audio_token(lc, lu, out_V, eos_idx, code_offset, AUDIO_CODE_FSQ_COUNT, cfg_scale,
+                                                temperature, top_p, top_k, seqs[orig_i].rng, compact_logits);
+            if (tok < 0) {
+                fprintf(stderr,
+                        "[LM-Phase2] Error: decode audio sampling failed (step=%d, batch=%d, out_V=%d, fsq=%d)\n",
+                        step, orig_i, out_V, AUDIO_CODE_FSQ_COUNT);
+                return {};
             }
-
-            // Extract ONLY the valid target tokens into the tiny compact array
-            compact_logits[0] = lc[eos_idx];
-            for (int c = 0; c < AUDIO_CODE_COUNT; c++) {
-                compact_logits[c + 1] = lc[code_offset + c];
-            }
-
-            // CPU samples instantly because it only has to sort ~2049 items instead of 150,000+
-            int compact_tok =
-                sample_top_k_p(compact_logits.data(), compact_V, temperature, top_p, top_k, seqs[orig_i].rng);
-
-            // Map the sampled index back to global vocabulary ID
-            int tok = (compact_tok == 0) ? TOKEN_IM_END : (AUDIO_CODE_BASE + compact_tok - 1);
 
             seqs[orig_i].last_token = tok;
 
             if (tok == TOKEN_IM_END) {
                 seqs[orig_i].done = true;
-            } else {
+            } else if (tok >= AUDIO_CODE_BASE && tok < AUDIO_CODE_BASE + AUDIO_CODE_FSQ_COUNT) {
                 seqs[orig_i].audio_codes.push_back(tok - AUDIO_CODE_BASE);
+            } else {
+                fprintf(stderr, "[LM-Phase2] Error: illegal decode audio token %d (step=%d, batch=%d, valid [%d..%d])\n",
+                        tok, step, orig_i, AUDIO_CODE_BASE, AUDIO_CODE_BASE + AUDIO_CODE_FSQ_COUNT - 1);
+                return {};
             }
         }
 

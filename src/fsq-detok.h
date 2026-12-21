@@ -12,8 +12,9 @@
 #include "qwen3-enc.h"
 
 // FSQ constants
-static const int FSQ_NDIMS     = 6;
-static const int FSQ_LEVELS[6] = { 8, 8, 8, 5, 5, 5 };
+static const int FSQ_NDIMS         = 6;
+static const int FSQ_LEVELS[6]     = { 8, 8, 8, 5, 5, 5 };
+static const int FSQ_CODEBOOK_SIZE = 8 * 8 * 8 * 5 * 5 * 5;  // 64000 valid FSQ indices (0..63999)
 
 // FSQ decode: integer index -> 6 normalized float values
 // Each dimension: level_idx / ((L-1)/2) - 1.0  (maps to [-1, 1])

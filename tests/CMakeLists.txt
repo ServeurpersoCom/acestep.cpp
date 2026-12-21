@@ -15,3 +15,14 @@ link_ggml_backends(test-model-store)
 add_executable(test-lm-prompt test-lm-prompt.cpp)
 target_link_libraries(test-lm-prompt PRIVATE acestep-core)
 link_ggml_backends(test-lm-prompt)
+
+# test-lm-phase2-fsq-range: standalone CPU check that Phase 2 audio code
+# sampling stays within the 64000-entry FSQ codebook + EOS.
+add_executable(test-lm-phase2-fsq-range test-lm-phase2-fsq-range.cpp)
+target_include_directories(test-lm-phase2-fsq-range PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/ggml/include
+)
+if(NOT MSVC)
+    target_link_libraries(test-lm-phase2-fsq-range PRIVATE m)
+endif()
